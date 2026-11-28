@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=dcd2b7d5a4a2e7aa4f2cfe6cd173c25b5b629995c8431198eceac29a936962a0
+rem JARVIS-SHA256=ff4ce3837d51de12a28afa937645280b057e83d1eebe34eaa6b5a36377757963
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -12,7 +12,7 @@ if "%JARVIS_RC%"=="4" pause
 exit /b %JARVIS_RC%
 #>
 <#
-    J.A.R.V.I.S. // Check-up système v3.32
+    J.A.R.V.I.S. // Check-up système v3.33
     -----------------------------------------------------------------
     Modules :
       [01] Système        : version Windows, uptime, redémarrage en attente
@@ -225,7 +225,7 @@ if (-not $PSCommandPath -and $env:JARVIS_SELF -and $env:JARVIS_ARGS) {
 # ------------------------------------------------------------------
 # Identité du programme et emplacement
 # ------------------------------------------------------------------
-$JarvisVersion = '3.32'
+$JarvisVersion = '3.33'
 $JarvisSelf = $env:JARVIS_SELF                     # défini par JARVIS.cmd
 if (-not $JarvisSelf) { $JarvisSelf = $PSCommandPath }  # lancement direct du .ps1
 $JarvisHome = $null
@@ -392,7 +392,7 @@ function Show-Banner {
         foreach ($l in $plain) { Write-Host $l -ForegroundColor Cyan; Pause-Ms 70 }
         Write-Host ''
         Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-        Write-Host '      module check-up v3.32' -ForegroundColor DarkGray
+        Write-Host '      module check-up v3.33' -ForegroundColor DarkGray
         Write-Host ''
         return
     }
@@ -412,7 +412,7 @@ function Show-Banner {
     }
     Write-Host ''
     Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-    Write-Host '      module check-up v3.32' -ForegroundColor DarkGray
+    Write-Host '      module check-up v3.33' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -2236,12 +2236,28 @@ function Test-ReminderScheduled($Read, $Expected) {
     return 'NONE'
 }
 
+function Get-NotificationsWhere([int]$Build) {
+    # Chemin de la page des notifications dans les Paramètres : « Notifications et actions » sous Windows 10 (build
+    # sous 22000), « Notifications » sous Windows 11 ou si le build est illisible (0). v3.33 : la touche [N] et la
+    # désinstallation écrivaient le chemin de Windows 11 sur tous les PC. Fonction pure, T1.
+    if ($Build -gt 0 -and $Build -lt 22000) { return 'Paramètres > Système > Notifications et actions' }
+    return 'Paramètres > Système > Notifications'
+}
+
+function Get-WinBuildNumber {
+    # Numéro de build de Windows lu dans le registre, 0 si illisible (Get-NotificationsWhere rend alors le chemin
+    # de Windows 11).
+    $b = $null
+    try { $b = ConvertTo-IntOrNull (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).CurrentBuild } catch { $b = $null }
+    if ($null -eq $b) { return 0 }
+    return $b
+}
+
 function Get-ReminderNotice([string]$Setting, [int]$Build) {
     # Réglage de Windows qui empêche le rappel de s'afficher (NotificationSetting) : rien n'est programmé, et la ligne dit
     # pourquoi sans demander de rien changer (l'utilisateur a pu couper J.A.R.V.I.S. exprès ; relecture du 28/11/2026).
     # $null : rien n'empêche, réglage vide (lu vide juste après l'inscription) ou inconnu. Fonction pure, T1.
-    $where = 'Paramètres > Système > Notifications'
-    if ($Build -gt 0 -and $Build -lt 22000) { $where = 'Paramètres > Système > Notifications et actions' }
+    $where = Get-NotificationsWhere $Build
     switch ($Setting) {
         'DisabledForApplication' { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : notifications de J.A.R.V.I.S. coupées dans Windows'; Sub = ('Pour le remettre un jour : {0}, J.A.R.V.I.S.' -f $where) } }
         'DisabledForUser'        { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : notifications coupées sur ce compte'; Sub = ('Pour les remettre un jour : {0}.' -f $where) } }
@@ -2434,6 +2450,13 @@ function Invoke-ReminderToggle {
     $saved = $null
     if ($cfg.ContainsKey('Reminder')) { $saved = $cfg['Reminder'] }
     $t = Get-ReminderToggle $saved
+    if ($t.NewValue -eq 'on' -and $false -eq (Test-SessionUser)) {
+        # v3.33 (relecture du 28/11/2026) : sous un autre compte que la session, Invoke-ReminderStep ne programme rien ;
+        # la touche annonçait pourtant « il sera programmé à la fin du prochain scan » (règle 14). Couper reste permis.
+        Write-Host '   [!] Rappel non activé : J.A.R.V.I.S. tourne sous un autre compte que celui de la session.' -ForegroundColor Yellow
+        Write-Host '       Le rappel s''afficherait pour ce compte-là, pas pour toi. Lance J.A.R.V.I.S. depuis ton compte pour l''activer.' -ForegroundColor DarkGray
+        return
+    }
     if (-not (Set-JarvisConfigValue 'Reminder' $t.NewValue)) {
         Write-Host '   [!] Réglage non enregistré (préférences illisibles ou protégées) : rien n''a changé.' -ForegroundColor Yellow
         return
@@ -2443,7 +2466,7 @@ function Invoke-ReminderToggle {
     } elseif (Remove-JarvisReminders) {
         Write-Host '   [ OK ] Rappel de check-up coupé : plus aucun rappel programmé (vérifié).' -ForegroundColor Green
     } else {
-        Write-Host '   [!] Rappel coupé, mais des rappels restent programmés : Paramètres > Système > Notifications, coupe J.A.R.V.I.S.' -ForegroundColor Yellow
+        Write-Host ('   [!] Rappel coupé, mais des rappels restent programmés : {0}, coupe J.A.R.V.I.S.' -f (Get-NotificationsWhere (Get-WinBuildNumber))) -ForegroundColor Yellow
     }
 }
 
@@ -3261,7 +3284,7 @@ function Uninstall-Jarvis {
         if (Test-Path -LiteralPath $l) { $left += $l }
     }
     # v3.31 : rappels retirés avant le dossier du profil (qui contient leur icône)
-    if (-not (Remove-JarvisReminders)) { $left += 'rappels de check-up : Paramètres > Système > Notifications, coupe J.A.R.V.I.S.' }
+    if (-not (Remove-JarvisReminders)) { $left += ('rappels de check-up : {0}, coupe J.A.R.V.I.S.' -f (Get-NotificationsWhere (Get-WinBuildNumber))) }
     foreach ($d in @((Join-Path $env:APPDATA 'JARVIS'), (Join-Path $env:LOCALAPPDATA 'JARVIS'))) {
         # Dossiers du profil, modifiables par n'importe quel programme : suppression qui ne suit aucune jonction
         if (-not $d -or (Split-Path -Leaf $d) -ne 'JARVIS') { continue }
@@ -4077,9 +4100,16 @@ function Get-ChkdskFixSwitch([string]$Text) {
     # 28/11/2026 dans C:\Windows\System32\fr-FR\ulib.dll.mui : « Exécutez chkdsk /spotfix pour corriger les
     # problèmes. », « Exécutez chkdsk /f pour corriger les problèmes. », « "chkdsk /f" requis », « Exécutez CHKDSK
     # avec l'option /F pour les corriger. »). /spotfix d'abord : c'est la correction la plus courte. Fonction pure, T1.
+    # v3.33 (relecture du 28/11/2026) : le même fichier contient aussi « Windows a trouvé des erreurs sur le disque,
+    # mais ne les corrigera pas, car la vérification de disque a été effectuée sans le paramètre /F (correction). »,
+    # qui ne nomme ni « chkdsk /f » ni « option /F » : avec le code 3, des erreurs sortaient en INFO « résultat non
+    # reconnu ». « sans le paramètre /F » seulement : « AVERTISSEMENT ! Le paramètre /F n'a pas été spécifié.
+    # Exécution de CHKDSK en mode lecture seule. » n'annonce aucune erreur. Messages anglais : non relevés (aucun
+    # fichier en-US sur le PC de relevé).
     $t = [string]$Text
     if ($t -match '(?i)chkdsk\s+/spotfix\b') { return '/spotfix' }
     if ($t -match '(?i)chkdsk\s+/f\b' -or $t -match '(?i)option\s+/f\b') { return '/f' }
+    if ($t -match '(?i)sans\s+le\s+param.{1,3}tre\s+/f\b') { return '/f' }
     return $null
 }
 
@@ -4185,14 +4215,18 @@ function Split-WingetLeftovers($Rows, [string[]]$AskedIds) {
     # Sépare les lignes encore proposées par winget après les mises à jour : Asked (demandées, donc en retard) et New
     # (absentes de la liste du scan : nouvelle mise à jour apparue depuis). Comparaison par Test-WingetStillListed
     # (identifiant coupé par winget compris). Fonction pure, T1.
-    $asked = @(); $new = @()
+    # v3.33 (relecture du 28/11/2026) : NoId = lignes dont l'identifiant n'a pas pu être lu. Elles étaient déjà au scan
+    # (« sans identifiant lisible », section 03) et ne peuvent pas être demandées : rangées dans New, elles étaient
+    # annoncées « apparue(s) pendant l'entretien, le prochain scan la proposera », faux deux fois.
+    $asked = @(); $new = @(); $noId = @()
     foreach ($r in @($Rows)) {
         if ($null -eq $r) { continue }
+        if (-not ([string]$r.Id).Trim()) { $noId += $r; continue }
         $hit = $false
         foreach ($id in @($AskedIds)) { if ($id -and (Test-WingetStillListed $id @($r))) { $hit = $true; break } }
         if ($hit) { $asked += $r } else { $new += $r }
     }
-    return [pscustomobject]@{ Asked = $asked; New = $new }
+    return [pscustomobject]@{ Asked = $asked; New = $new; NoId = $noId }
 }
 
 function Get-WingetScanState([string]$Raw, [int]$Parsed) {
@@ -7515,6 +7549,16 @@ function Invoke-WingetUpdates {
         if ($fresh.Count -gt 1) { Write-Host '       Rien à faire maintenant : le prochain scan les proposera.' -ForegroundColor DarkGray }
         else { Write-Host '       Rien à faire maintenant : le prochain scan la proposera.' -ForegroundColor DarkGray }
     }
+    # v3.33 : application sans identifiant lisible, déjà signalée au scan ; winget ne peut pas la viser
+    $noIdRows = @($split.NoId)
+    if ($noIdRows.Count -gt 0) {
+        Write-Action 'INFO' ('{0} application(s) sans identifiant lisible, que J.A.R.V.I.S. ne peut pas mettre à jour :' -f $noIdRows.Count)
+        foreach ($l in $noIdRows) {
+            Write-Host ('       - ' + (Cut $l.Name 60) + '  ' + $l.Installed + ' -> ' + $l.Available) -ForegroundColor Cyan
+            $script:Report.Add('       - ' + (Cut $l.Name 60) + '  ' + $l.Installed + ' -> ' + $l.Available)
+        }
+        Write-Host '       À mettre à jour depuis l''application elle-même ou Microsoft Store > Bibliothèque.' -ForegroundColor DarkGray
+    }
     if ($left.Count -gt 0) {
         Write-Action 'WARN' ("{0} application(s) toujours en retard :" -f $left.Count)
         foreach ($l in $left) {
@@ -7848,7 +7892,12 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($null -eq (Get-ChkdskFixSwitch $snap)) 'correction inventée pour une analyse impossible'
         Assert-True ($null -eq (Get-ChkdskFixSwitch "chkdsk D: /scan /forceofflinefix`r`n")) '/forceofflinefix pris pour /f'
         Assert-True ($null -eq (Get-ChkdskFixSwitch $null) -and $null -eq (Get-ChkdskFixSwitch '')) 'correction inventée sans texte'
-        '{0}/{0} cas + 7 lectures de la correction' -f $cases.Count
+        # v3.33 : message d'erreurs relevé dans fr-FR\ulib.dll.mui qui ne nomme pas « chkdsk /f »
+        $noF = "Windows a trouvé des erreurs sur le disque, mais ne les corrigera pas, car la vérification de disque a été effectuée sans le paramètre /F (correction).`r`n"
+        Assert-True ((Get-ChkdskFixSwitch $noF) -eq '/f') 'erreurs « sans le paramètre /F » non lues'
+        Assert-True ((Get-ChkdskVerdict 3 $noF) -eq 'ERRORS') 'code 3 avec « sans le paramètre /F » : erreurs non reconnues'
+        Assert-True ($null -eq (Get-ChkdskFixSwitch "AVERTISSEMENT ! Le paramètre /F n'a pas été spécifié.`r`nExécution de CHKDSK en mode lecture seule.`r`n")) 'avertissement de lecture seule pris pour des erreurs'
+        '{0}/{0} cas + 10 lectures de la correction' -f $cases.Count
     }
     Test-Case 'Périphériques en erreur : appareil logiciel ou matériel' {
         # v3.32, relevé de PC-LV du 27/11/2026 : « Synthetic Gamepad » (SWD\...) recevait « débranche-le »
@@ -9185,7 +9234,12 @@ function Invoke-SelfTestAnalyzers {
         Assert-True (@($s.Asked).Count -eq 0 -and @($s.New).Count -eq 0) 'liste vide mal lue'
         $s = Split-WingetLeftovers @($null, $rows[1]) @('git.git', '')
         Assert-True (@($s.Asked).Count -eq 1 -and @($s.New).Count -eq 0) 'valeur nulle, casse ou identifiant vide mal traités'
-        '6/6 cas'
+        # v3.33 : ligne sans identifiant lisible = ni demandée ni nouvelle
+        $bare = @([pscustomobject]@{ Name = 'AppSansId'; Id = ''; Installed = '1.0'; Available = '2.0' }, [pscustomobject]@{ Name = 'Autre'; Id = '  '; Installed = '1'; Available = '2' }, $rows[0])
+        $s = Split-WingetLeftovers $bare @('Git.Git')
+        Assert-True (@($s.NoId).Count -eq 2 -and @($s.New).Count -eq 1 -and @($s.Asked).Count -eq 0) ('sans identifiant : {0} sans id, {1} nouvelles, {2} demandées' -f @($s.NoId).Count, @($s.New).Count, @($s.Asked).Count)
+        Assert-True (@((Split-WingetLeftovers $rows @()).NoId).Count -eq 0) 'identifiant lisible rangé sans identifiant'
+        '8/8 cas'
     }
     Test-Case 'winget : codes, application retirée, version changée' {
         # Relevés de PC-LV le 21/11/2026 (journaux de winget) : CCleaner 0x8A150011, Java 0x8A150006 puis absent
@@ -9961,6 +10015,8 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($app11.Text -match 'non programmé' -and $app11.Sub -match 'Système > Notifications, J\.A\.R\.V\.I\.S\.') ('Windows 11 : ' + $app11.Sub)
         Assert-True ($app11.Sub -notmatch '\bactive\b') 'demande de réactiver ce que l''utilisateur a coupé'
         Assert-True ((Get-ReminderNotice 'DisabledForApplication' 19045).Sub -match 'Notifications et actions') 'Windows 10 : chemin faux'
+        # v3.33 : même chemin pour la touche [N] et la désinstallation
+        Assert-True ((Get-NotificationsWhere 19045) -match 'Notifications et actions$' -and (Get-NotificationsWhere 26300) -match 'Notifications$' -and (Get-NotificationsWhere 0) -match 'Notifications$') 'chemin des notifications selon le build'
         Assert-True ((Get-ReminderNotice 'DisabledForUser' 26300).Text -match 'coupées sur ce compte') 'notifications du compte coupées : texte absent'
         Assert-True ($null -ne (Get-ReminderNotice 'DisabledByGroupPolicy' 26300) -and $null -ne (Get-ReminderNotice 'DisabledByManifest' 26300)) 'stratégie ou refus : rien'
         '8/8 cas'
