@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=d9024e375390d0be810c09c8ff6d4576b4d3a683fbeae6eb51802f95272214c8
+rem JARVIS-SHA256=6c8760abf75dbe187bbc23968d3a5c1d71c29fa4b24cc24f4eaa48026d1178c1
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -2377,6 +2377,35 @@ function Test-SessionUser {
     } catch { return $null }
 }
 
+function Get-ReminderToggle($Saved) {
+    # Touche [N] du menu (v3.31, demande de Thomas du 28/11/2026) : état affiché et valeur après appui. Pas encore
+    # choisi ou valeur inconnue : N active. Fonction pure, T1.
+    $s = ([string]$Saved).Trim().ToLowerInvariant()
+    if ($s -eq 'on') { return [pscustomobject]@{ Label = 'activé (N pour le couper)'; NewValue = 'off' } }
+    if ($s -eq 'off') { return [pscustomobject]@{ Label = 'coupé (N pour l''activer)'; NewValue = 'on' } }
+    return [pscustomobject]@{ Label = 'pas encore choisi (N pour l''activer)'; NewValue = 'on' }
+}
+
+function Invoke-ReminderToggle {
+    # Touche [N] : active ou coupe le rappel. Coupé : rappels programmés retirés tout de suite (relu). Activé : programmé
+    # à la fin du prochain scan, qui donne la date du dernier check-up.
+    $cfg = Get-JarvisConfig
+    $saved = $null
+    if ($cfg.ContainsKey('Reminder')) { $saved = $cfg['Reminder'] }
+    $t = Get-ReminderToggle $saved
+    if (-not (Set-JarvisConfigValue 'Reminder' $t.NewValue)) {
+        Write-Host '   [!] Réglage non enregistré (préférences illisibles ou protégées) : rien n''a changé.' -ForegroundColor Yellow
+        return
+    }
+    if ($t.NewValue -eq 'on') {
+        Write-Host '   [ OK ] Rappel de check-up activé : il sera programmé à la fin du prochain scan.' -ForegroundColor Green
+    } elseif (Remove-JarvisReminders) {
+        Write-Host '   [ OK ] Rappel de check-up coupé : plus aucun rappel programmé (vérifié).' -ForegroundColor Green
+    } else {
+        Write-Host '   [!] Rappel coupé, mais des rappels restent programmés : Paramètres > Système > Notifications, coupe J.A.R.V.I.S.' -ForegroundColor Yellow
+    }
+}
+
 function Invoke-ReminderStep {
     # Fin de scan (v3.31) : question posée une fois (réponse dans config.json, Reminder ; une annulation la fait reposer
     # au scan suivant), puis rappels reprogrammés à chaque scan. Rien pour une copie sans installation. Le résultat va au
@@ -2402,7 +2431,7 @@ function Invoke-ReminderStep {
         $val = 'off'
         if ($yes) { $val = 'on' }
         if (-not (Set-JarvisConfigValue 'Reminder' $val)) { Write-Host '   [!] Réponse non mémorisée : la question sera reposée au prochain scan.' -ForegroundColor Yellow }
-        if (-not $yes) { Write-Host '   >> Pas de rappel.' -ForegroundColor DarkGray; return }
+        if (-not $yes) { Write-Host '   >> Pas de rappel. Pour l''activer plus tard : touche N au menu de J.A.R.V.I.S.' -ForegroundColor DarkGray; return }
     }
     $r = Set-JarvisReminders (Get-Date) $Name
     Write-Host ''
@@ -9815,6 +9844,15 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($null -ne (Get-ReminderNotice 'DisabledByGroupPolicy' 26300) -and $null -ne (Get-ReminderNotice 'DisabledByManifest' 26300)) 'stratégie ou refus : rien'
         '8/8 cas'
     }
+    Test-Case 'Rappel : touche N du menu' {
+        $tgCases = @(@('on', 'off', '^activé'), @(' ON ', 'off', '^activé'), @('off', 'on', '^coupé'),
+                     @($null, 'on', '^pas encore choisi'), @('', 'on', '^pas encore choisi'), @('peut-être', 'on', '^pas encore choisi'))
+        foreach ($c in $tgCases) {
+            $tg = Get-ReminderToggle $c[0]
+            Assert-True ($tg.NewValue -eq $c[1] -and $tg.Label -match $c[2]) ('« {0} » -> {1} / {2}' -f $c[0], $tg.NewValue, $tg.Label)
+        }
+        '{0}/{0} cas' -f $tgCases.Count
+    }
 }
 
 function Test-OtherAvListed {
@@ -10823,6 +10861,9 @@ while (-not $modeOk) {
         if ($showM) { Write-Host '   [M] Module winget  ~1-3 min    facultatif : versions détaillées des mises à jour d''applications' -ForegroundColor Gray }
         if ($JarvisInstalled) { Write-Host '   [4] Désinstaller J.A.R.V.I.S.' -ForegroundColor DarkGray }
         Write-Host '   [R] Ouvrir le dossier des rapports' -ForegroundColor DarkGray
+        # v3.31 : rappel de check-up activé ou coupé à tout moment (demande de Thomas du 28/11/2026), JARVIS installé
+        $hasInst = [bool](Get-InstalledJarvis)
+        if ($hasInst) { Write-Host ('   [N] Rappel de check-up : ' + (Get-ReminderToggle (Get-JarvisConfig)['Reminder']).Label) -ForegroundColor DarkGray }
         Write-Host '   [Échap] Quitter' -ForegroundColor DarkGray
         $buildKeys = {
             $k = @('1', '2', '3')
@@ -10830,13 +10871,14 @@ while (-not $modeOk) {
             if ($showM) { $k += 'M' }
             if ($JarvisInstalled) { $k += '4' }
             $k += 'R'
+            if ($hasInst) { $k += 'N' }
             $k
         }
         # Seules les touches affichées sont acceptées ; Entrée lance le scan rapide
         $keys = @(& $buildKeys)
         $m = Read-Choice ('   >> Protocole [' + ($keys -join '/') + '] (Entrée = 1)') $keys '1'
         if ($null -eq $m) { exit }
-        while ($m -eq 'R' -or $m -eq 'M' -or $m -eq 'U') {
+        while ($m -eq 'R' -or $m -eq 'M' -or $m -eq 'U' -or $m -eq 'N') {
             if ($m -eq 'R') {
                 $rd = Get-ReportDir
                 if ($rd) { Start-Process -FilePath (Join-Path $WinDir 'explorer.exe') -ArgumentList ('"{0}"' -f $rd) }
@@ -10844,6 +10886,8 @@ while (-not $modeOk) {
             } elseif ($m -eq 'U') {
                 Invoke-JarvisSelfUpdate $upd.Info      # ne revient ici qu'en cas d'annulation ou d'échec
                 Write-Host ''
+            } elseif ($m -eq 'N') {
+                Invoke-ReminderToggle
             } else {
                 Invoke-WingetModuleOffer
                 $showM = Test-ShowWingetOffer

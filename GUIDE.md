@@ -44,7 +44,7 @@ C'est fait. La prochaine fois, ouvre JARVIS depuis le **menu Démarrer** (tape �
    - appuie sur **Échap** pour refuser (Échap veut toujours dire « non ») ;
    - si tu tapes autre chose, JARVIS ne devine pas : il repose la question.
    Le ménage supprime pour de bon : une corbeille vidée ne se récupère pas. Si tu n'es pas sûr de ce qu'elle contient, refuse cette question-là.
-   La première fois (JARVIS installé), il te demande s'il doit te rappeler de refaire un check-up : appuie sur **Entrée** pour oui, ou tape **n** puis **Entrée** pour non. Avec oui, une notification de Windows apparaît en bas à droite de l'écran 30 jours après ton dernier check-up (puis à 32, 35 et 40 jours si tu ne l'as pas refait). Sous Windows 11, clique dessus pour lancer JARVIS ; sous Windows 10, ouvre JARVIS depuis le menu Démarrer.
+   La première fois (JARVIS installé), il te demande s'il doit te rappeler de refaire un check-up : appuie sur **Entrée** pour oui, ou tape **n** puis **Entrée** pour non. Avec oui, une notification de Windows apparaît en bas à droite de l'écran 30 jours après ton dernier check-up (puis à 32, 35 et 40 jours si tu ne l'as pas refait). Sous Windows 11, clique dessus pour lancer JARVIS ; sous Windows 10, ouvre JARVIS depuis le menu Démarrer. Pour changer d'avis plus tard : touche **N** au menu de JARVIS (elle active ou coupe le rappel).
    Si Windows a besoin de redémarrer après ses mises à jour, JARVIS te le propose en tout dernier.
 7. En cas de doute, refuse : rien n'est grave si tu ne fais rien.
 
