@@ -68,7 +68,7 @@ $CmdDeleteAllowed = @{ 'Start-DelayedDelete' = 1 }
 # les liens morts se retirent par DeleteValue et DeleteTask, comptés dans $LowDeleteAllowed.
 $RegTaskDeleteAllowed = @{}
 # Nombre minimal de tests T1 attendus (garde-fou contre un lot de tests vidé par erreur).
-$MinT1 = 111
+$MinT1 = 112
 
 $script:Fails = New-Object System.Collections.Generic.List[string]
 function Add-Fail([string]$Message) {

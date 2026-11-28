@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=fd4a66369ea4e3ea7311bc3f13d09242715badaacef437f44c720c001050a22a
+rem JARVIS-SHA256=dcd2b7d5a4a2e7aa4f2cfe6cd173c25b5b629995c8431198eceac29a936962a0
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -12,7 +12,7 @@ if "%JARVIS_RC%"=="4" pause
 exit /b %JARVIS_RC%
 #>
 <#
-    J.A.R.V.I.S. // Check-up système v3.31
+    J.A.R.V.I.S. // Check-up système v3.32
     -----------------------------------------------------------------
     Modules :
       [01] Système        : version Windows, uptime, redémarrage en attente
@@ -225,7 +225,7 @@ if (-not $PSCommandPath -and $env:JARVIS_SELF -and $env:JARVIS_ARGS) {
 # ------------------------------------------------------------------
 # Identité du programme et emplacement
 # ------------------------------------------------------------------
-$JarvisVersion = '3.31'
+$JarvisVersion = '3.32'
 $JarvisSelf = $env:JARVIS_SELF                     # défini par JARVIS.cmd
 if (-not $JarvisSelf) { $JarvisSelf = $PSCommandPath }  # lancement direct du .ps1
 $JarvisHome = $null
@@ -392,7 +392,7 @@ function Show-Banner {
         foreach ($l in $plain) { Write-Host $l -ForegroundColor Cyan; Pause-Ms 70 }
         Write-Host ''
         Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-        Write-Host '      module check-up v3.31' -ForegroundColor DarkGray
+        Write-Host '      module check-up v3.32' -ForegroundColor DarkGray
         Write-Host ''
         return
     }
@@ -412,7 +412,7 @@ function Show-Banner {
     }
     Write-Host ''
     Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-    Write-Host '      module check-up v3.31' -ForegroundColor DarkGray
+    Write-Host '      module check-up v3.32' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -727,20 +727,23 @@ function Read-Answer([string]$Prompt) {
     $null = Request-Attention   # fenêtre remise devant sans prendre le clavier (v3.26)
     Write-Host ($Prompt + ' : ') -NoNewline
     $sb = New-Object System.Text.StringBuilder
-    while ($true) {
-        $k = [Console]::ReadKey($true)
-        if ($k.Key -eq [ConsoleKey]::Enter) { Write-Host ''; return $sb.ToString() }
-        $ctrlC = ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control)) -or ([int]$k.KeyChar -eq 3)
-        if ($k.Key -eq [ConsoleKey]::Escape -or $ctrlC) {
-            Write-Host ' [annulé]' -ForegroundColor DarkGray
-            return $null
+    try {
+        while ($true) {
+            $k = [Console]::ReadKey($true)
+            Reset-AttentionTop   # première touche : on est revenu, la fenêtre redevient ordinaire (v3.32)
+            if ($k.Key -eq [ConsoleKey]::Enter) { Write-Host ''; return $sb.ToString() }
+            $ctrlC = ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control)) -or ([int]$k.KeyChar -eq 3)
+            if ($k.Key -eq [ConsoleKey]::Escape -or $ctrlC) {
+                Write-Host ' [annulé]' -ForegroundColor DarkGray
+                return $null
+            }
+            if ($k.Key -eq [ConsoleKey]::Backspace) {
+                if ($sb.Length -gt 0) { [void]$sb.Remove($sb.Length - 1, 1); Write-Host "`b `b" -NoNewline }
+                continue
+            }
+            if ([int]$k.KeyChar -ge 32) { [void]$sb.Append($k.KeyChar); Write-Host ([string]$k.KeyChar) -NoNewline }
         }
-        if ($k.Key -eq [ConsoleKey]::Backspace) {
-            if ($sb.Length -gt 0) { [void]$sb.Remove($sb.Length - 1, 1); Write-Host "`b `b" -NoNewline }
-            continue
-        }
-        if ([int]$k.KeyChar -ge 32) { [void]$sb.Append($k.KeyChar); Write-Host ([string]$k.KeyChar) -NoNewline }
-    }
+    } finally { Reset-AttentionTop }
 }
 
 function Get-YesNo($Answer, [bool]$DefaultYes = $false) {
@@ -1760,6 +1763,8 @@ function Initialize-NativeFocus {
 [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO fi);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
 '@
         return $true
     } catch { return $false }
@@ -1780,7 +1785,15 @@ function Request-Attention {
     #   son bouton clignote.
     # Aucun contournement du verrou de Windows (Alt simulé, AttachThreadInput) : la frappe destinée à une autre
     # fenêtre répondrait à JARVIS. Limite : dans Windows Terminal, un onglet caché d'une fenêtre déjà au premier plan
-    # ne reçoit aucun signal. Rend NONE, SHOWN (remise devant et clignotement) ou FLASH (clignotement seul).
+    # ne reçoit aucun signal. Rend NONE, SHOWN (remise devant et clignotement), FLASH (clignotement seul) ou TAKEN.
+    # v3.32 (retour de Thomas du 28/11/2026 : pendant un scan complet, le bouton clignotait mais la question restait
+    # cachée) : une fenêtre réduite est rouverte sans recevoir le clavier (SW_SHOWNOACTIVATE), puis remise devant
+    # comme les autres. Mesuré le 28/11/2026 sur le PC de Thomas, sans droits admin, ancienne console et Windows
+    # Terminal : une fenêtre qui a déjà été active une fois (toujours le cas ici : on a répondu au menu) se rouvre
+    # sans prendre le clavier, qu'elle ait été réduite active ou inactive ; seule une fenêtre jamais activée le
+    # prenait (fenêtre de banc lancée en arrière-plan : c'est ce qu'avait vu le relevé du 24/11). Le style « ne
+    # s'active pas » (WS_EX_NOACTIVATE) n'y change rien : non utilisé. Clavier reçu malgré tout (TAKEN) : plus aucune
+    # réouverture jusqu'à la fin ($script:AttentionNoRestore). Banc : chantiers/banc_devant.ps1.
     if ($script:AttentionOff) { return 'NONE' }
     try {
         if (-not (Initialize-NativeWin) -or -not (Initialize-NativeFocus)) {
@@ -1796,11 +1809,29 @@ function Request-Attention {
         if (-not [JarvisNative.Win]::IsWindowVisible($win)) { return 'NONE' }
         if ([JarvisNative.Focus]::GetForegroundWindow() -eq $win) { return 'NONE' }
         $res = 'FLASH'
+        if ([JarvisNative.Win]::IsIconic($win) -and -not $script:AttentionNoRestore) {
+            # SW_SHOWNOACTIVATE (4). La fenêtre appartient à un autre processus : elle se rouvre après le retour de
+            # ShowWindow, d'où l'attente (1 s au plus) avant de regarder qui a le clavier.
+            $null = [JarvisNative.Focus]::ShowWindow($win, 4)
+            for ($i = 0; $i -lt 20 -and [JarvisNative.Win]::IsIconic($win); $i++) { Start-Sleep -Milliseconds 50 }
+            Start-Sleep -Milliseconds 150
+            if ([JarvisNative.Focus]::GetForegroundWindow() -eq $win) {
+                # Le clavier est arrivé ici malgré tout : on ne recommence pas, et rien d'autre à signaler
+                $script:AttentionNoRestore = $true
+                return 'TAKEN'
+            }
+        }
         if (-not [JarvisNative.Win]::IsIconic($win)) {
-            # SWP_NOSIZE (1) + SWP_NOMOVE (2) + SWP_NOACTIVATE (0x10) ; HWND_TOPMOST (-1) puis HWND_NOTOPMOST (-2) :
-            # la fenêtre reste au-dessus des fenêtres ordinaires sans rester « toujours visible »
+            # SWP_NOSIZE (1) + SWP_NOMOVE (2) + SWP_NOACTIVATE (0x10) ; HWND_TOPMOST (-1) : « toujours visible ».
+            # v3.32 (retour de Thomas du 28/11/2026, fenêtre ouverte derrière d'autres pendant un scan complet : le
+            # bouton clignotait, la question restait cachée) : jusqu'à la v3.31, le retour immédiat à HWND_NOTOPMOST
+            # laissait la fenêtre devant seulement jusqu'au premier clic dans la fenêtre active, qui repassait
+            # dessus (mesuré le 28/11/2026 : une frappe la laisse devant, un clic la recouvre). Elle reste donc
+            # « toujours visible » tant que la question attend ; Reset-AttentionTop la rend ordinaire à la première
+            # touche reçue (Read-Answer) et à la fin du programme. Une fenêtre déjà « toujours visible » par le
+            # choix de l'utilisateur (WS_EX_TOPMOST, 8, dans GWL_EXSTYLE, -20) n'est pas notée : elle le restera.
+            if (([JarvisNative.Focus]::GetWindowLong($win, -20) -band 8) -eq 0) { $script:AttentionTopWin = $win }
             $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
-            $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13)
             $res = 'SHOWN'
         }
         $fi = New-Object JarvisNative.Focus+FLASHWINFO
@@ -1810,6 +1841,16 @@ function Request-Attention {
         $null = [JarvisNative.Focus]::FlashWindowEx([ref]$fi)
         return $res
     } catch { return 'NONE' }
+}
+
+function Reset-AttentionTop {
+    # v3.32 : fin du « toujours visible » posé par Request-Attention (HWND_NOTOPMOST, -2, sans activation). Appelée à
+    # la première touche d'une réponse, à la fin de chaque question et à la fin du programme. Sans effet si rien
+    # n'a été posé.
+    $w = $script:AttentionTopWin
+    if ($null -eq $w) { return }
+    $script:AttentionTopWin = $null
+    try { $null = [JarvisNative.Win]::SetWindowPos($w, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13) } catch { return }
 }
 
 function Get-WinRectArg {
@@ -4030,17 +4071,37 @@ function Invoke-CleanTarget($Target, [switch]$Approved) {
     }
 }
 
-function Get-ChkdskVerdict($Code) {
+function Get-ChkdskFixSwitch([string]$Text) {
+    # Correction que chkdsk demande lui-même à la fin de « chkdsk X: /scan » : '/spotfix', '/f', ou $null si le
+    # texte n'en nomme aucune. Les messages citent la commande telle quelle dans toutes les langues (relevé du
+    # 28/11/2026 dans C:\Windows\System32\fr-FR\ulib.dll.mui : « Exécutez chkdsk /spotfix pour corriger les
+    # problèmes. », « Exécutez chkdsk /f pour corriger les problèmes. », « "chkdsk /f" requis », « Exécutez CHKDSK
+    # avec l'option /F pour les corriger. »). /spotfix d'abord : c'est la correction la plus courte. Fonction pure, T1.
+    $t = [string]$Text
+    if ($t -match '(?i)chkdsk\s+/spotfix\b') { return '/spotfix' }
+    if ($t -match '(?i)chkdsk\s+/f\b' -or $t -match '(?i)option\s+/f\b') { return '/f' }
+    return $null
+}
+
+function Get-ChkdskVerdict($Code, [string]$Text = '') {
     # Code de sortie de « chkdsk X: /scan » (documentation de chkdsk : 0 aucune erreur, 1 corrigées, 2 nettoyage,
-    # 3 erreurs non corrigées). v3.26 (audit, constat V7) : code absent ou non numérique = UNKNOWN (avant,
-    # [int]$null valait 0, soit « aucune erreur », règle 24) ; code hors 0 à 3 (outil en panne ou refusé) =
-    # UNKNOWN, plus « erreurs détectées, correction nécessaire » en rouge. Fonction pure, T1.
+    # 3 = disque non vérifié OU erreurs non corrigées). v3.26 (audit, constat V7) : code absent ou non numérique =
+    # UNKNOWN (avant, [int]$null valait 0, soit « aucune erreur », règle 24) ; code hors 0 à 3 (outil en panne ou
+    # refusé) = UNKNOWN, plus « erreurs détectées, correction nécessaire » en rouge.
+    # v3.32 (remarque laissée à la relecture de la v3.26) : le code 3 seul ne prouve pas des erreurs, il sort aussi
+    # quand l'analyse n'a pas pu se faire (« Une erreur de capture instantanée s'est produite lors de l'analyse de
+    # ce lecteur », « Impossible d'ouvrir le volume en accès direct »). ERRORS seulement si le texte nomme la
+    # correction à lancer (Get-ChkdskFixSwitch) ; sinon UNKNOWN (règle 15 : un état inconnu n'est jamais FAIL).
+    # Fonction pure, T1.
     $n = ConvertTo-IntOrNull $Code
     if ($null -eq $n) { return 'UNKNOWN' }
     if ($n -eq 0) { return 'CLEAN' }
     if ($n -eq 1) { return 'FIXED' }
     if ($n -eq 2) { return 'MINOR' }
-    if ($n -eq 3) { return 'ERRORS' }
+    if ($n -eq 3) {
+        if ($null -ne (Get-ChkdskFixSwitch $Text)) { return 'ERRORS' }
+        return 'UNKNOWN'
+    }
     return 'UNKNOWN'
 }
 
@@ -4488,7 +4549,7 @@ function Get-FirewallVerdict($Off, $Others) {
     # sortait alors en FAIL. Le pare-feu de Windows lui-même n'est pas dans cette liste. Fonction pure, T1.
     # $Off    : profils du pare-feu de Windows désactivés (noms affichés) ; $null = lecture impossible
     # $Others : autres pare-feu, objets { Name ; On } (On = $null : état illisible) ; $null = Centre de sécurité illisible
-    # Rend { Level ; Text ; Subs } (Level : OK, FAIL ou INFO ; Subs : lignes de conseil).
+    # Rend { Level ; Text ; Subs } (Level : OK, WARN, FAIL ou INFO ; Subs : lignes de conseil).
     $on = @(); $offOthers = @(); $unread = @()
     foreach ($o in @($Others)) {
         if ($null -eq $o) { continue }
@@ -4512,6 +4573,15 @@ function Get-FirewallVerdict($Off, $Others) {
         $r.Text = 'celui de Windows désactivé (' + $where + '), état de ' + ($unread -join ', ') + ' illisible'
         $r.Subs = @('Ouvre ' + ($unread -join ', ') + ' et vérifie que son pare-feu est actif. Sinon : Sécurité Windows',
                     '> Pare-feu et protection du réseau > chaque réseau désactivé > Activé.')
+        return $r
+    }
+    if ($null -eq $Others) {
+        # v3.32 (remarque laissée à la relecture de la v3.26) : Centre de sécurité illisible = impossible de savoir si
+        # un autre logiciel gère le pare-feu. WARN avec le geste, plus FAIL (règle 15 : un état inconnu n'est jamais
+        # FAIL) ; pas INFO non plus : le pare-feu de Windows est bien lu coupé, et rien ne montre un remplaçant.
+        $r.Level = 'WARN'; $r.Text = 'celui de Windows désactivé (' + $where + '), autres pare-feu non vérifiables'
+        $r.Subs = @('Sécurité Windows > Pare-feu et protection du réseau > chaque réseau désactivé > Activé.',
+                    'Si un autre logiciel de sécurité gère ton pare-feu, vérifie plutôt qu''il est actif.')
         return $r
     }
     $r.Level = 'FAIL'; $r.Text = 'désactivé : ' + $where
@@ -6583,9 +6653,13 @@ function Get-WindowsSupportVerdict($Build, $EditionId, [datetime]$Now, $Ubr, $La
 function Get-Win11ReasonText([string]$Reason) {
     # Raison d'un refus de Windows 11 donnée par Windows (valeur RedReason, voir Get-Win11Appraisal), en clair.
     # CpuFms relevé sur PC-LV le 27/11/2026 (Core i5-6200U, 6e génération) ; les autres noms viennent de relevés
-    # publiés sur des forums (non vérifié) : un nom inconnu est cité tel quel. Fonction pure, T1.
+    # publiés sur des forums (non vérifié) : un nom inconnu est cité tel quel. v3.32 : CPU et SModeState ajoutés
+    # (recherche du 28/11/2026, blogs seulement ; SystemDriveTooFull laissé de côté, deux sources en désaccord sur
+    # sa forme). Fonction pure, T1.
     switch -Regex (([string]$Reason).Trim()) {
         '^CpuFms$'          { return 'processeur trop ancien pour Windows 11 (absent de la liste de Microsoft)' }
+        '^Cpu$'             { return 'processeur non pris en charge par Windows 11' }
+        '^SModeState$'      { return 'Windows en mode S, non accepté par Windows 11 sur cette édition' }
         '^CpuModel$'        { return 'modèle de processeur non pris en charge par Windows 11' }
         '^CpuCores$'        { return 'processeur à moins de 2 cœurs' }
         '^CpuSpeed$'        { return 'processeur trop lent (moins de 1 GHz)' }
@@ -7545,8 +7619,9 @@ function Invoke-EndOfScan([string]$RepFile) {
 
     # 1. Questions : réparation de Windows, puis entretien courant
     $repair = Read-RepairOffer
-    foreach ($L in $script:ChkdskFix) {
-        Write-Host ("   >> Volume {0}: correction conseillée : chkdsk {0}: /spotfix" -f $L) -ForegroundColor Yellow
+    foreach ($ckFix in $script:ChkdskFix) {
+        # v3.32 : chaque entrée est « X: /spotfix » ou « X: /f », la correction que chkdsk a demandée
+        Write-Host ("   >> Volume {0} correction conseillée : chkdsk {1}" -f ([string]$ckFix).Substring(0, 2), $ckFix) -ForegroundColor Yellow
         Write-Host '      (pour le disque système, la correction a lieu au prochain redémarrage)' -ForegroundColor DarkGray
     }
     $cleanProp = Get-CleanProposal $script:CleanTargets $CleanMinBytes $isAdmin
@@ -7745,16 +7820,57 @@ function Invoke-SelfTestAnalyzers {
     Test-Case 'CHKDSK : codes de sortie 0-3, code absent ou inattendu' {
         # v3.26 (constat V7) : code absent = UNKNOWN (avant [int]$null = 0 = « aucune erreur ») ; code hors 0 à 3 =
         # UNKNOWN (avant « erreurs détectées » en rouge)
+        # v3.32 : le code 3 seul = UNKNOWN (il sort aussi quand l'analyse n'a pas pu se faire) ; ERRORS seulement si
+        # le texte nomme la correction. Textes relevés dans fr-FR\ulib.dll.mui, fins de ligne CRLF (règle 0).
+        $spot = "Windows a détecté des problèmes qui doivent être corrigés hors connexion.`r`nExécutez chkdsk /spotfix pour corriger les problèmes.`r`n"
+        $full = "Windows a détecté des problèmes et a rencontré un échec de réparation en ligne -- « chkdsk /f » requis.`r`nExécutez chkdsk /f pour corriger les problèmes.`r`n"
+        $ap = [string][char]0x2019      # apostrophe des vrais messages de chkdsk (règle 2 : jamais tapée dans le code)
+        $snap = "Une erreur de capture instantanée s${ap}est produite lors de l${ap}analyse de ce lecteur. Vous pouvez réessayer mais si le problème persiste, exécutez une analyse et une réparation hors connexion.`r`n"
         $cases = @(
-            @(0, 'CLEAN'), @(1, 'FIXED'), @(2, 'MINOR'), @(3, 'ERRORS'), @('0', 'CLEAN'), @(' 3 ', 'ERRORS'),
-            @($null, 'UNKNOWN'), @('', 'UNKNOWN'), @('abc', 'UNKNOWN'), @(4, 'UNKNOWN'), @(-1, 'UNKNOWN'),
-            @(-1073741819, 'UNKNOWN')
+            @(0, '', 'CLEAN'), @(1, '', 'FIXED'), @(2, '', 'MINOR'), @(3, '', 'UNKNOWN'), @('0', '', 'CLEAN'), @(' 3 ', '', 'UNKNOWN'),
+            @($null, '', 'UNKNOWN'), @('', '', 'UNKNOWN'), @('abc', '', 'UNKNOWN'), @(4, '', 'UNKNOWN'), @(-1, '', 'UNKNOWN'),
+            @(-1073741819, '', 'UNKNOWN'),
+            @(3, $spot, 'ERRORS'), @(' 3 ', $full, 'ERRORS'), @(3, $snap, 'UNKNOWN'),
+            @(3, "Impossible d${ap}ouvrir le volume en accès direct.`r`n", 'UNKNOWN'),
+            @(3, "Windows has found problems that must be fixed offline.`r`nPlease run `"chkdsk /spotfix`" to fix it.`r`n", 'ERRORS'),
+            # Un texte d'erreurs ne change rien aux autres codes : le code décide d'abord
+            @(0, $spot, 'CLEAN'), @(4, $spot, 'UNKNOWN'), @($null, $spot, 'UNKNOWN')
         )
         foreach ($c in $cases) {
-            $got = Get-ChkdskVerdict $c[0]
-            Assert-True ($got -eq $c[1]) ("code « {0} » -> {1}, attendu {2}" -f $c[0], $got, $c[1])
+            $got = Get-ChkdskVerdict $c[0] $c[1]
+            Assert-True ($got -eq $c[2]) ("code « {0} » -> {1}, attendu {2}" -f $c[0], $got, $c[2])
         }
-        '{0}/{0} cas' -f $cases.Count
+        Assert-True ((Get-ChkdskVerdict 0) -eq 'CLEAN' -and (Get-ChkdskVerdict 3) -eq 'UNKNOWN') 'appel sans texte'
+        Assert-True ((Get-ChkdskFixSwitch $spot) -eq '/spotfix') 'correction /spotfix non lue'
+        Assert-True ((Get-ChkdskFixSwitch $full) -eq '/f') 'correction /f non lue'
+        Assert-True ((Get-ChkdskFixSwitch ($full + $spot)) -eq '/spotfix') '/spotfix doit passer avant /f'
+        Assert-True ((Get-ChkdskFixSwitch "Exécutez CHKDSK avec l'option /F pour les corriger.`r`n") -eq '/f') 'option /F non lue'
+        Assert-True ($null -eq (Get-ChkdskFixSwitch $snap)) 'correction inventée pour une analyse impossible'
+        Assert-True ($null -eq (Get-ChkdskFixSwitch "chkdsk D: /scan /forceofflinefix`r`n")) '/forceofflinefix pris pour /f'
+        Assert-True ($null -eq (Get-ChkdskFixSwitch $null) -and $null -eq (Get-ChkdskFixSwitch '')) 'correction inventée sans texte'
+        '{0}/{0} cas + 7 lectures de la correction' -f $cases.Count
+    }
+    Test-Case 'Périphériques en erreur : appareil logiciel ou matériel' {
+        # v3.32, relevé de PC-LV du 27/11/2026 : « Synthetic Gamepad » (SWD\...) recevait « débranche-le »
+        $n = 0
+        foreach ($c in @(@('SWD\SYNTHETICGAMEPADENUM\SYNTHETICGAMEPAD0', $true), @('swd\msrras\ms_pppoeminiport', $true), @('ROOT\NET\0000', $true),
+                         @('SWD\DRIVERENUM\{1234}', $true), @('swd\printenum\{1234}', $false), @('SWD\MMDEVAPI\{0.0.1}', $false),
+                         @('SWD\DAFUPNPPROVIDER\uuid:1', $false), @('SWD\DAFWSDPROVIDER\urn:1', $false), @('SWD\WPDBUSENUM\_??_USBSTOR', $false),
+                         @('SWD\RADIO\BLUETOOTH_1', $false), @('SWD\RADIOX\1', $true),
+                         @(' ROOT\MEDIA\0001 ', $true), @('USB\VID_046D&PID_C52B\5&2A3', $false), @('PCI\VEN_8086&DEV_A0C8', $false),
+                         @('HTREE\ROOT\0', $false), @('ACPI\ROOT\1', $false), @('SWDX\A\B', $false), @('ROOT', $false), @('', $false), @($null, $false))) {
+            Assert-True ((Test-SoftwareDevice $c[0]) -eq $c[1]) ('« {0} » : logiciel = {1}, attendu {2}' -f $c[0], (Test-SoftwareDevice $c[0]), $c[1]); $n++
+        }
+        $soft = @(Get-DeviceErrorAdvice @('SWD\SYNTHETICGAMEPADENUM\SYNTHETICGAMEPAD0'))
+        Assert-True ($soft.Count -eq 2 -and (($soft -join ' ') -notmatch 'branche-le') -and (($soft -join ' ') -match 'rien à débrancher')) ('appareil logiciel : ' + ($soft -join ' / ')); $n++
+        $hard = @(Get-DeviceErrorAdvice @('USB\VID_046D&PID_C52B\5&2A3'))
+        Assert-True ($hard.Count -eq 2 -and (($hard -join ' ') -match 'débranche-le') -and (($hard -join ' ') -notmatch 'logiciel')) ('matériel : ' + ($hard -join ' / ')); $n++
+        $both = @(Get-DeviceErrorAdvice @('USB\VID_046D&PID_C52B\5&2A3', 'ROOT\NET\0000', $null))
+        Assert-True ($both.Count -eq 4 -and (($both -join ' ') -match 'débranche-le') -and (($both -join ' ') -match 'Appareil logiciel')) ('les deux : ' + ($both -join ' / ')); $n++
+        # Identifiant vide = matériel (conseil d'avant) ; liste vide ou absente = aucun conseil
+        Assert-True ((@(Get-DeviceErrorAdvice @(''))).Count -eq 2) 'identifiant vide sans conseil'; $n++
+        Assert-True ((@(Get-DeviceErrorAdvice @())).Count -eq 0 -and (@(Get-DeviceErrorAdvice $null)).Count -eq 0) 'conseil sans périphérique'; $n++
+        ('{0}/{0} cas' -f $n)
     }
 
     Test-Case 'winget : tableau FR + bruit de progression' {
@@ -8133,7 +8249,8 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($null -eq (Select-RollupFixName $pk $null)) 'révision absente : un paquet choisi'; $n++
         Assert-True ($null -eq (Select-RollupFixName @() 7846)) 'liste vide : un paquet inventé'; $n++
         foreach ($c in @(@('CpuFms', 'trop ancien'), @('cpufms', 'trop ancien'), @('CpuCores', '2 cœurs'), @('Memory', '4 Go'),
-                         @('SystemDriveSize', '64 Go'), @('TpmVersion', 'TPM'), @('UefiSecureBoot', 'Secure Boot'), @(' Xyz ', 'Xyz'))) {
+                         @('SystemDriveSize', '64 Go'), @('TpmVersion', 'TPM'), @('UefiSecureBoot', 'Secure Boot'), @(' Xyz ', 'Xyz'),
+                         @('CPU', 'processeur non pris en charge'), @('SModeState', 'mode S'), @('CpuXyz', 'CpuXyz'))) {
             Assert-True ((Get-Win11ReasonText $c[0]) -like ('*' + $c[1] + '*')) ('raison « {0} » : {1}' -f $c[0], (Get-Win11ReasonText $c[0])); $n++
         }
         ('{0}/{0} cas' -f $n)
@@ -8394,7 +8511,8 @@ function Invoke-SelfTestAnalyzers {
             @(@(), @(), 'OK', 'actif sur tous'),
             @(@(), $null, 'OK', 'actif sur tous'),
             @(@('privé', 'public'), @(), 'FAIL', 'désactivé : réseau privé, public'),
-            @(@('public'), $null, 'FAIL', 'désactivé'),
+            # v3.32 : Centre de sécurité illisible = WARN, plus FAIL (on ne sait pas si un autre logiciel le gère)
+            @(@('public'), $null, 'WARN', 'celui de Windows désactivé (réseau public), autres pare-feu non vérifiables'),
             @(@('public'), @($on), 'OK', 'géré par Norton (celui de Windows'),
             @($null, @($on), 'OK', 'géré par Norton'),
             @(@('public'), @($off), 'FAIL', 'désactivé'),
@@ -10641,6 +10759,42 @@ function Get-CMErrorText([int]$code) {
     }
 }
 
+function Test-SoftwareDevice([string]$DeviceId) {
+    # Appareil logiciel : créé par Windows ou par un programme, sans matériel à brancher. Son identifiant commence
+    # par SWD\ (appareil créé par un logiciel) ou ROOT\ (pilote posé à la racine : carte réseau d'un VPN, carte son
+    # virtuelle...). v3.32, relevé de PC-LV du 27/11/2026 : « Synthetic Gamepad », code 28
+    # (SWD\SYNTHETICGAMEPADENUM\SYNTHETICGAMEPAD0, composant Xbox de Windows : « XBOX Synthetic Gamepad Bus » sur le PC
+    # de Thomas), recevait le conseil « débranche-le ». Sous SWD\, Windows range aussi le reflet de vrais appareils,
+    # qui restent du matériel ici (relevé du 28/11/2026 sur le PC de Thomas : MMDEVAPI = micro et casque, PRINTENUM =
+    # imprimantes, DAFUPNPPROVIDER = box, RADIO = Bluetooth ; WPDBUSENUM = clés USB et téléphones, non relevé).
+    # Fonction pure, T1.
+    $id = ([string]$DeviceId).Trim()
+    if ($id -match '^ROOT\\') { return $true }
+    if ($id -match '^SWD\\') { return ($id -notmatch '^SWD\\(MMDEVAPI|PRINTENUM|WPDBUSENUM|RADIO|DAF[A-Z0-9]*)\\') }
+    return $false
+}
+
+function Get-DeviceErrorAdvice($DeviceIds) {
+    # Conseil sous les périphériques en erreur (section 04), selon leurs identifiants : « débranche-le » seulement
+    # s'il reste au moins un vrai matériel ; un appareil logiciel (Test-SoftwareDevice) a son propre conseil.
+    # Identifiant vide ou inconnu = matériel (conseil d'avant). Rend les lignes de conseil. Fonction pure, T1.
+    $soft = 0; $hard = 0
+    foreach ($d in @($DeviceIds)) {
+        if ($null -eq $d) { continue }
+        if (Test-SoftwareDevice ([string]$d)) { $soft++ } else { $hard++ }
+    }
+    $subs = @()
+    if ($hard -gt 0) {
+        $subs += 'Appareil externe : débranche-le et rebranche-le. Sinon, clic droit sur Démarrer > Gestionnaire de'
+        $subs += 'périphériques > appareil marqué d''un triangle > clic droit > Mettre à jour le pilote, puis redémarre.'
+    }
+    if ($soft -gt 0) {
+        $subs += 'Appareil logiciel (créé par Windows ou un programme, rien à débrancher) : redémarre le PC. Si la ligne'
+        $subs += 'revient et que tout fonctionne chez toi, tu peux l''ignorer ; sinon mets à jour le programme concerné.'
+    }
+    return $subs
+}
+
 function Format-Date($d) {
     if ($null -eq $d) { return 'inconnue' }
     try { return ([datetime]$d).ToString('yyyy-MM-dd') } catch { return 'inconnue' }
@@ -11611,6 +11765,7 @@ foreach ($g in $gpus) {
 # Périphériques en erreur
 $bad = @($pnpAll | Where-Object { $null -ne $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 0 })
 $realBad = 0
+$badIds = @()      # v3.32 : identifiants des périphériques en alerte, pour un conseil juste (Get-DeviceErrorAdvice)
 foreach ($d in $bad) {
     $n = $d.DeviceID
     if ($d.Name) { $n = $d.Name }
@@ -11621,14 +11776,17 @@ foreach ($d in $bad) {
         Write-Status (Cut $n 32) 'service Bluetooth du téléphone sans pilote (normal)' 'INFO'
     } else {
         $realBad++
-        Write-Status (Cut $n 32) ("code {0} : {1}" -f $code, (Get-CMErrorText $code)) 'WARN'
+        $badIds += [string]$d.DeviceID
+        $devWhat = "code {0} : {1}" -f $code, (Get-CMErrorText $code)
+        if (Test-SoftwareDevice ([string]$d.DeviceID)) { $devWhat += ' (appareil logiciel)' }
+        Write-Status (Cut $n 32) $devWhat 'WARN'
     }
 }
 if (-not $pnpRead) { Write-Status 'Périphériques en erreur' 'lecture impossible' 'INFO' }
 elseif ($realBad -eq 0) { Write-Status 'Périphériques en erreur' 'aucun' 'OK' }
 else {
-    Write-Sub 'Appareil externe : débranche-le et rebranche-le. Sinon, clic droit sur Démarrer > Gestionnaire de'
-    Write-Sub 'périphériques > appareil marqué d''un triangle > clic droit > Mettre à jour le pilote, puis redémarre.'
+    # v3.32 (relevé de PC-LV du 27/11/2026) : plus de « débranche-le » pour un appareil logiciel
+    foreach ($devSub in @(Get-DeviceErrorAdvice $badIds)) { Write-Sub $devSub }
 }
 
 # ==================================================================
@@ -12884,11 +13042,11 @@ if ($script:DeepMode) {
         $ck = Invoke-ProcessSpinner -Label ("CHKDSK {0}: /scan" -f $L) `
               -FilePath (Get-SystemToolPath 'chkdsk.exe') `
               -Arguments ("{0}: /scan" -f $L) -TimeoutSec 3600 -Encoding 'Oem'
-        $code = $null
-        if ($ck) { $code = $ck.Code }
+        $code = $null; $ckText = ''
+        if ($ck) { $code = $ck.Code; $ckText = [string]$ck.Text }
 
         $lbl = "Disque {0}: (CHKDSK)" -f $L
-        $ckv = Get-ChkdskVerdict $code
+        $ckv = Get-ChkdskVerdict $code $ckText
         if ($null -eq $code) { Write-Status $lbl 'délai dépassé' 'WARN'; Write-Sub $later }
         elseif ($ckv -eq 'CLEAN') { Write-Status $lbl 'aucune erreur' 'OK' }
         elseif ($ckv -eq 'FIXED') {
@@ -12897,16 +13055,19 @@ if ($script:DeepMode) {
         }
         elseif ($ckv -eq 'MINOR') { Write-Status $lbl 'nettoyage mineur nécessaire' 'INFO' }
         elseif ($ckv -eq 'UNKNOWN') {
-            # v3.26 (constat V7) : code inattendu = l'analyse n'a pas abouti, pas « erreurs » en rouge
+            # v3.26 (constat V7) : code inattendu = l'analyse n'a pas abouti, pas « erreurs » en rouge. v3.32 : de même
+            # pour le code 3 quand chkdsk ne nomme aucune correction (analyse non faite)
             Write-Status $lbl ('résultat non reconnu (code {0})' -f $code) 'INFO'
             Write-Sub $later
         }
         else {
             Write-Status $lbl 'erreurs détectées, correction nécessaire' 'FAIL'
-            $script:ChkdskFix.Add($L)
+            # v3.32 : la correction est celle que chkdsk demande (/spotfix ou /f), plus toujours /spotfix
+            $ckFix = '{0}: {1}' -f $L, (Get-ChkdskFixSwitch $ckText)
+            $script:ChkdskFix.Add($ckFix)
             # v3.23 : la commande de correction est aussi dans le rapport (avant, seulement à l'écran en fin de scan)
             Write-Sub 'Sauvegarde d''abord tes fichiers importants. Puis clic droit sur Démarrer > Terminal (admin)'
-            Write-Sub ('ou Windows PowerShell (admin), tape  chkdsk {0}: /spotfix  et Entrée.' -f $L)
+            Write-Sub ('ou Windows PowerShell (admin), tape  chkdsk {0}  et Entrée.' -f $ckFix)
             if (('{0}:' -f $L) -eq $SysDrive) { Write-Sub 'Pour ce disque, réponds O : la correction se fait au prochain redémarrage.' }
         }
     }
@@ -12982,6 +13143,7 @@ Write-Host ''
 Type-Line '   >> Fin de session. J.A.R.V.I.S. se met en veille.' 'DarkCyan'
 Read-Answer '   [Entrée pour fermer]' | Out-Null
 } finally {
+    Reset-AttentionTop
     try { [Console]::TreatControlCAsInput = $false } catch {}
     $null = Set-QuickEdit $false
     Restore-ConsoleFont
