@@ -227,12 +227,76 @@ if ($JarvisSelf -like '*.cmd') { Unblock-File -LiteralPath $JarvisSelf -ErrorAct
 $WinDir = [Environment]::GetFolderPath('Windows')
 if (-not $WinDir) { $WinDir = $env:windir }
 $SysDrive = $WinDir.Substring(0, 2)
+
+function Resolve-ProfileImagePath([string]$Value, [string]$WindowsDir) {
+    # Chemin du profil tel que Windows l'inscrit dans sa liste des profils (ProfileImagePath) : « C:\Users\Marie », ou
+    # « %SystemDrive%\Users\Marie » (seule variable acceptée, remplacée par le lecteur du dossier Windows). '' pour
+    # tout le reste (vide, relatif, réseau, autre variable). Fonction pure, testée en T1.
+    $v = ([string]$Value).Trim()
+    if ($v -match '^(?i)%SystemDrive%\\') {
+        if (-not $WindowsDir -or $WindowsDir.Length -lt 2) { return '' }
+        $v = $WindowsDir.Substring(0, 2) + $v.Substring(13)
+    }
+    if ($v -notmatch '^[A-Za-z]:\\[^%<>"|?*]+$') { return '' }
+    return $v.TrimEnd('\')
+}
+
+function Get-ProfileRoot {
+    # Dossier du profil du compte qui exécute J.A.R.V.I.S., lu dans la liste des profils de Windows (HKLM, que seul un
+    # administrateur modifie ; vue 64 bits), sans passer par aucune variable d'environnement. '' si illisible.
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $view = [Microsoft.Win32.RegistryView]::Default
+        if ([Environment]::Is64BitOperatingSystem) { $view = [Microsoft.Win32.RegistryView]::Registry64 }
+        $hk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+        $k = $hk.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid)
+        if ($null -eq $k) { return '' }
+        $v = [string]$k.GetValue('ProfileImagePath', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $k.Close()
+        return (Resolve-ProfileImagePath $v ([Environment]::GetFolderPath('Windows')))
+    } catch { return '' }
+}
+
+function Select-AccountDir([bool]$Elevated, [string]$EnvDir, [string]$ProfileDir, [string]$ShellDir) {
+    # Dossier du compte à utiliser. En administrateur : celui du profil inscrit par Windows ($ProfileDir), à défaut
+    # celui que Windows donne ($ShellDir), à défaut la variable. Sans droits admin : la variable d'abord (aucune
+    # frontière de droits à protéger ; le scan d'essai et les bancs s'en servent pour travailler dans un dossier
+    # jetable). Fonction pure, testée en T1.
+    $order = @($EnvDir, $ShellDir, $ProfileDir)
+    if ($Elevated) { $order = @($ProfileDir, $ShellDir, $EnvDir) }
+    foreach ($d in $order) { if ($d) { return [string]$d } }
+    return ''
+}
+
+function Get-AccountDir([string]$Kind) {
+    # Dossier « Local » (%LOCALAPPDATA%) ou « Roaming » (%APPDATA%) du compte qui exécute J.A.R.V.I.S.
+    # v3.33 (relecture du 28/11/2026) : J.A.R.V.I.S. y écrit en administrateur (préférences, rapports, icône,
+    # sauvegardes) et y supprime son dossier à la désinstallation, or un programme du compte peut redéfinir ces
+    # variables. Mesuré le 29/11/2026 : [Environment]::GetFolderPath suit lui aussi la variable USERPROFILE
+    # (« C:\faux\AppData\Local » avec USERPROFILE=C:\faux). En administrateur, le dossier vient donc de la liste des
+    # profils de Windows (Get-ProfileRoot), s'il existe bien sur le disque.
+    $envDir = $env:LOCALAPPDATA
+    $folder = 'LocalApplicationData'
+    $sub = 'AppData\Local'
+    if ($Kind -eq 'Roaming') { $envDir = $env:APPDATA; $folder = 'ApplicationData'; $sub = 'AppData\Roaming' }
+    $elev = $false
+    try { $elev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { $elev = $false }
+    $prof = ''
+    if ($elev) {
+        $root = Get-ProfileRoot
+        if ($root -and [IO.Directory]::Exists($root + '\' + $sub)) { $prof = $root + '\' + $sub }
+    }
+    return (Select-AccountDir $elev ([string]$envDir) $prof ([string][Environment]::GetFolderPath($folder)))
+}
+
+$LocalDir = Get-AccountDir 'Local'
+$RoamingDir = Get-AccountDir 'Roaming'
 $DefaultInstallDir = Join-Path (Get-ProgramFilesDir) 'JARVIS'
-$ReportRoot = Join-Path $env:LOCALAPPDATA 'JARVIS\Rapports'
+$ReportRoot = Join-Path $LocalDir 'JARVIS\Rapports'
 $JarvisRepo = 'onjouequand/jarvis'                 # dépôt GitHub des versions publiées
 $JarvisReleasePage = 'https://github.com/' + $JarvisRepo + '/releases/latest'
-$LegacyDirs = @('C:\Outils\JARVIS', (Join-Path $env:LOCALAPPDATA 'Programs\JARVIS'))
-$CfgDir   = Join-Path $env:APPDATA 'JARVIS'
+$LegacyDirs = @('C:\Outils\JARVIS', (Join-Path $LocalDir 'Programs\JARVIS'))
+$CfgDir   = Join-Path $RoamingDir 'JARVIS'
 $CfgFile  = Join-Path $CfgDir 'config.json'
 $RegKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JARVIS'
 $StartLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'JARVIS.lnk'
@@ -243,7 +307,7 @@ $ReminderAppId = 'JARVIS.CheckUp'
 $ReminderKey   = 'HKCU:\Software\Classes\AppUserModelId\' + $ReminderAppId
 # Réglages que Windows crée à la première notification (retirés aussi à la désinstallation)
 $ReminderSettingsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\' + $ReminderAppId
-$ReminderIcon  = Join-Path $env:LOCALAPPDATA 'JARVIS\rappel.png'
+$ReminderIcon  = Join-Path $LocalDir 'JARVIS\rappel.png'
 
 $ErrorActionPreference = 'SilentlyContinue'
 # v3.25 (relecture du lot D) : entrée redirigée (scan d'essai de GitHub, banc d'essai), les erreurs du programme lui-même
@@ -718,6 +782,12 @@ function Read-Answer([string]$Prompt) {
     $sb = New-Object System.Text.StringBuilder
     try {
         while ($true) {
+            # v3.33 : fenêtre à onglets gardée devant ; si on passe à un autre onglet pendant que la question attend,
+            # elle redevient ordinaire (sinon elle resterait devant tout pour un onglet qu'on ne voit plus)
+            while ($script:AttentionTopHosted -and $null -ne $script:AttentionTopWin -and -not [Console]::KeyAvailable) {
+                Start-Sleep -Milliseconds 150
+                if (-not (Test-AttentionTabShown $script:AttentionTopWin)) { Reset-AttentionTop }
+            }
             $k = [Console]::ReadKey($true)
             Reset-AttentionTop   # première touche : on est revenu, la fenêtre redevient ordinaire (v3.32)
             if ($k.Key -eq [ConsoleKey]::Enter) { Write-Host ''; return $sb.ToString() }
@@ -1031,6 +1101,47 @@ function Test-SafeCleanTarget([string]$Path, $Allowed = $null) {
     return $true
 }
 
+function Get-CompileTempDir([bool]$Elevated, [string]$WindowsDir) {
+    # Dossier par lequel passe la compilation des fonctions de Windows (Add-NativeType) : <Windows>\Temp en
+    # administrateur, '' sinon (dossier temporaire du compte, comme avant). Fonction pure, testée en T1.
+    if (-not $Elevated -or -not $WindowsDir) { return '' }
+    return ($WindowsDir.TrimEnd('\') + '\Temp')
+}
+
+function Add-NativeType([string]$Name, [string]$MemberDefinition) {
+    # v3.33 (relecture du 28/11/2026, mesuré le 29/11/2026) : Add-Type écrit le code à compiler puis la bibliothèque
+    # compilée dans le dossier temporaire (xxxx.0.cs, xxxx.dll), et la charge ensuite. Lancé en administrateur
+    # depuis le compte de la session, ce dossier est celui du compte : un programme du compte pouvait y remplacer la
+    # bibliothèque avant son chargement, et se retrouver exécuté en administrateur. En administrateur, la compilation
+    # passe donc par <Windows>\Temp, où un programme non élevé ne peut ni lister ni modifier les fichiers créés par
+    # un administrateur : TMP et TEMP changés le temps de la compilation seulement (le reste du programme vise
+    # toujours le dossier temporaire du compte). Dossier absent, lien, ou compilation en échec : essai comme avant.
+    # -ErrorAction Stop : une compilation en échec arrive dans le « catch » de l'appelant (le réglage général
+    # SilentlyContinue l'aurait laissée passer pour réussie).
+    $dir = ''
+    try {
+        $elev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $dir = Get-CompileTempDir $elev ([Environment]::GetFolderPath('Windows'))
+        if ($dir) {
+            $reparse = (([int][IO.File]::GetAttributes($dir)) -band [int][IO.FileAttributes]::ReparsePoint) -ne 0
+            if ($reparse -or -not [IO.Directory]::Exists($dir)) { $dir = '' }
+        }
+    } catch { $dir = '' }
+    if ($dir) {
+        $oldTmp = $env:TMP
+        $oldTemp = $env:TEMP
+        try {
+            $env:TMP = $dir
+            $env:TEMP = $dir
+            Add-Type -Namespace JarvisNative -Name $Name -MemberDefinition $MemberDefinition -ErrorAction Stop
+            return
+        }
+        catch { $dir = '' }
+        finally { $env:TMP = $oldTmp; $env:TEMP = $oldTemp }
+    }
+    Add-Type -Namespace JarvisNative -Name $Name -MemberDefinition $MemberDefinition -ErrorAction Stop
+}
+
 function Get-OnDiskBytes([int64]$Length, [IO.FileAttributes]$Attributes, $Allocated) {
     # Place qu'un fichier libère vraiment. Fichier creux ou compressé : la place allouée ($Allocated, lue par
     # Get-AllocatedBytes), jamais plus que sa taille ; $null si elle n'a pas pu être lue. Autre fichier : sa taille.
@@ -1047,7 +1158,7 @@ function Get-AllocatedBytes([string]$Path) {
     # Place réellement occupée sur le disque par un fichier (GetCompressedFileSizeW) ; $null si illisible
     try {
         if (-not ('JarvisNative.DiskSize' -as [type])) {
-            Add-Type -Namespace JarvisNative -Name DiskSize -MemberDefinition @'
+            Add-NativeType 'DiskSize' @'
 [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern uint GetCompressedFileSizeW(string path, out uint high);
 '@
         }
@@ -1167,7 +1278,7 @@ function Initialize-NativeBin {
            '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHQueryRecycleBin(string pszRootPath, ref SHQUERYRBINFO pSHQueryRBInfo);' + "`r`n" +
            '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHEmptyRecycleBin(IntPtr hwnd, string pszRootPath, uint dwFlags);'
     try {
-        Add-Type -Namespace JarvisNative -Name Bin -MemberDefinition $def
+        Add-NativeType 'Bin' $def
         return $true
     } catch { return $false }
 }
@@ -1705,7 +1816,7 @@ function Initialize-NativeWin {
     # Fonctions de Windows pour lire et placer la fenêtre (chargées une seule fois)
     if ('JarvisNative.Win' -as [type]) { return $true }
     try {
-        Add-Type -Namespace JarvisNative -Name Win -MemberDefinition @'
+        Add-NativeType 'Win' @'
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
@@ -1746,16 +1857,63 @@ function Get-JarvisWindow {
 function Initialize-NativeFocus {
     # Fonctions de Windows pour signaler une question (chargées une seule fois). FLASHWINFO : 32 octets en 64 bits,
     # 20 en 32 bits (règle 28, contrôlé en T1) ; cbSize est pris par Marshal.SizeOf.
+    # v3.33 : WatchClose pose un gestionnaire de fermeture de la console (croix de la fenêtre, onglet fermé, fin de
+    # session : types 2, 5 et 6). Windows l'appelle sur un fil à part, PowerShell n'exécute alors aucun « finally »
+    # (mesuré le 28/11/2026) : c'est lui qui retire le « toujours visible » posé par Request-Attention sur la fenêtre
+    # notée dans TopWin. Il rend false : la fermeture suit son cours, Ctrl+C et Ctrl+Pause ne sont pas touchés.
     if ('JarvisNative.Focus' -as [type]) { return $true }
     try {
-        Add-Type -Namespace JarvisNative -Name Focus -MemberDefinition @'
+        Add-NativeType 'Focus' @'
 [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO fi);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
 [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int max);
+[DllImport("user32.dll", EntryPoint = "SetWindowPos")] static extern bool SetPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+public delegate bool CloseHandler(uint type);
+[DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CloseHandler handler, bool add);
+public static IntPtr TopWin = IntPtr.Zero;
+static CloseHandler keep;
+static bool OnClose(uint type) {
+    if (type >= 2) { IntPtr w = TopWin; if (w != IntPtr.Zero) { TopWin = IntPtr.Zero; SetPos(w, new IntPtr(-2), 0, 0, 0, 0, 0x13); } }
+    return false;
+}
+public static bool WatchClose() { if (keep == null) { keep = new CloseHandler(OnClose); return SetConsoleCtrlHandler(keep, true); } return true; }
 '@
         return $true
+    } catch { return $false }
+}
+
+function Test-TabShown([string]$WindowTitle, [string]$ConsoleTitle) {
+    # v3.33 : dans une fenêtre à onglets (Windows Terminal), l'onglet de J.A.R.V.I.S. est-il celui qu'on voit ? Le
+    # titre de la fenêtre est celui de l'onglet affiché (mesuré le 29/11/2026 sur le PC de Thomas, Windows Terminal
+    # 1.25 : « Temoin » quand l'autre onglet est affiché, le titre de J.A.R.V.I.S. quand c'est le sien ; la fenêtre
+    # de console cachée, elle, se dit visible dans les deux cas). Égalité, ou l'un des deux précédé d'un préfixe
+    # terminé par deux-points (« Administrateur : » ajouté par Windows). Titre vide ou différent (titre imposé par
+    # un réglage du terminal) : $false, la fenêtre n'est alors pas gardée devant. Fonction pure, testée en T1.
+    if (-not $WindowTitle -or -not $ConsoleTitle) { return $false }
+    $a = $WindowTitle.Trim()
+    $b = $ConsoleTitle.Trim()
+    if (-not $a -or -not $b) { return $false }
+    if ($a -ceq $b) { return $true }
+    foreach ($pair in @(@($a, $b), @($b, $a))) {
+        $long = [string]$pair[0]
+        $short = [string]$pair[1]
+        if ($long.Length -gt $short.Length -and $long.EndsWith($short, [StringComparison]::Ordinal)) {
+            $prefix = $long.Substring(0, $long.Length - $short.Length).TrimEnd()
+            if ($prefix.EndsWith(':')) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-AttentionTabShown([IntPtr]$Win) {
+    # Titre de la fenêtre à onglets comparé au titre de cette console (lecture seule). Illisible : $false.
+    try {
+        $sb = New-Object System.Text.StringBuilder 1024
+        $null = [JarvisNative.Focus]::GetWindowText($Win, $sb, 1024)
+        return (Test-TabShown $sb.ToString() ([string]$Host.UI.RawUI.WindowTitle))
     } catch { return $false }
 }
 
@@ -1783,6 +1941,12 @@ function Request-Attention {
     # prenait (fenêtre de banc lancée en arrière-plan : c'est ce qu'avait vu le relevé du 24/11). Le style « ne
     # s'active pas » (WS_EX_NOACTIVATE) n'y change rien : non utilisé. Clavier reçu malgré tout (TAKEN) : plus aucune
     # réouverture jusqu'à la fin ($script:AttentionNoRestore). Banc : chantiers/banc_devant.ps1.
+    # v3.33 (check-up du 28/11/2026, mesuré) : le « toujours visible » vaut pour toute la fenêtre. Dans Windows
+    # Terminal à plusieurs onglets, il restait posé même si l'onglet de J.A.R.V.I.S. était caché derrière un autre,
+    # et pour de bon si cet onglet était fermé pendant la question. Désormais : fenêtre à onglets gardée devant
+    # seulement si l'onglet de J.A.R.V.I.S. est celui affiché (Test-TabShown), sinon simple remise devant comme
+    # jusqu'à la v3.31 ; Read-Answer la rend ordinaire dès qu'on change d'onglet ; le gestionnaire WatchClose la rend
+    # ordinaire si la console est fermée. Banc : chantiers/banc_onglets.ps1.
     if ($script:AttentionOff) { return 'NONE' }
     try {
         if (-not (Initialize-NativeWin) -or -not (Initialize-NativeFocus)) {
@@ -1819,8 +1983,23 @@ function Request-Attention {
             # « toujours visible » tant que la question attend ; Reset-AttentionTop la rend ordinaire à la première
             # touche reçue (Read-Answer) et à la fin du programme. Une fenêtre déjà « toujours visible » par le
             # choix de l'utilisateur (WS_EX_TOPMOST, 8, dans GWL_EXSTYLE, -20) n'est pas notée : elle le restera.
-            if (([JarvisNative.Focus]::GetWindowLong($win, -20) -band 8) -eq 0) { $script:AttentionTopWin = $win }
-            $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
+            $userTop = (([JarvisNative.Focus]::GetWindowLong($win, -20) -band 8) -ne 0)
+            $hosted = ($win -ne $con)
+            $stay = $true
+            if ($hosted) { $stay = Test-AttentionTabShown $win }
+            if ($stay) {
+                if (-not $userTop) {
+                    $script:AttentionTopWin = $win
+                    $script:AttentionTopHosted = $hosted
+                    [JarvisNative.Focus]::TopWin = $win
+                    $null = [JarvisNative.Focus]::WatchClose()
+                }
+                $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
+            } elseif (-not $userTop) {
+                # Onglet caché : la fenêtre passe devant les fenêtres ordinaires sans rester « toujours visible »
+                $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
+                $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13)
+            }
             $res = 'SHOWN'
         }
         $fi = New-Object JarvisNative.Focus+FLASHWINFO
@@ -1839,7 +2018,11 @@ function Reset-AttentionTop {
     $w = $script:AttentionTopWin
     if ($null -eq $w) { return }
     $script:AttentionTopWin = $null
-    try { $null = [JarvisNative.Win]::SetWindowPos($w, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13) } catch { return }
+    $script:AttentionTopHosted = $false
+    try {
+        [JarvisNative.Focus]::TopWin = [IntPtr]::Zero
+        $null = [JarvisNative.Win]::SetWindowPos($w, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13)
+    } catch { return }
 }
 
 function Get-WinRectArg {
@@ -2000,7 +2183,7 @@ function Set-QuickEdit([bool]$Off) {
     # tourne ($Off = $true), puis remis s'il était actif ($Off = $false). Sans effet dans Windows Terminal.
     try {
         if (-not ('JarvisNative.ConMode' -as [type])) {
-            Add-Type -Namespace JarvisNative -Name ConMode -MemberDefinition @'
+            Add-NativeType 'ConMode' @'
 [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
 [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
 [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
@@ -2026,7 +2209,7 @@ function Set-NoSleep([bool]$On) {
     # Empêche la mise en veille tant que J.A.R.V.I.S. travaille (l'écran peut s'éteindre)
     try {
         if (-not ('JarvisNative.Power' -as [type])) {
-            Add-Type -Namespace JarvisNative -Name Power -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+            Add-NativeType 'Power' '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
         }
         $flags = [uint32]2147483648                 # ES_CONTINUOUS
         if ($On) { $flags = [uint32]2147483649 }    # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
@@ -3269,7 +3452,7 @@ function Uninstall-Jarvis {
     Write-Host ("     - {0}\JARVIS.cmd" -f $JarvisHome) -ForegroundColor Gray
     Write-Host '     - raccourcis JARVIS du menu Démarrer et du Bureau' -ForegroundColor Gray
     Write-Host '     - profil et choix mémorisés (%APPDATA%\JARVIS), rapports (%LOCALAPPDATA%\JARVIS)' -ForegroundColor Gray
-    Write-Host '     - sauvegardes des liens morts retirés (%LOCALAPPDATA%\JARVIS\Sauvegardes)' -ForegroundColor Gray
+    Write-Host '     - sauvegardes des liens morts retirés (dossiers « Sauvegardes » de J.A.R.V.I.S.)' -ForegroundColor Gray
     Write-Host '     - rappels de check-up programmés (notifications de Windows)' -ForegroundColor Gray
     if (Test-WingetModule) { Write-Host '     (le module winget de Microsoft est conservé : d''autres outils peuvent s''en servir)' -ForegroundColor DarkGray }
     Write-Host '   Pour annuler : appuie sur Entrée ou Échap.' -ForegroundColor DarkGray
@@ -3284,10 +3467,18 @@ function Uninstall-Jarvis {
     }
     # v3.31 : rappels retirés avant le dossier du profil (qui contient leur icône)
     if (-not (Remove-JarvisReminders)) { $left += ('rappels de check-up : {0}, coupe J.A.R.V.I.S.' -f (Get-NotificationsWhere (Get-WinBuildNumber))) }
-    foreach ($d in @((Join-Path $env:APPDATA 'JARVIS'), (Join-Path $env:LOCALAPPDATA 'JARVIS'))) {
+    # v3.33 : dossiers du compte lus par Get-AccountDir (en administrateur, pas par les variables d'environnement :
+    # elles choisissaient ici quoi supprimer)
+    foreach ($d in @((Join-Path $RoamingDir 'JARVIS'), (Join-Path $LocalDir 'JARVIS'))) {
         # Dossiers du profil, modifiables par n'importe quel programme : suppression qui ne suit aucune jonction
         if (-not $d -or (Split-Path -Leaf $d) -ne 'JARVIS') { continue }
         if (-not (Remove-TreeNoJunction $d)) { $left += $d }
+    }
+    # v3.33 : sauvegardes des liens morts gardées dans le dossier d'installation (Select-BackupBase), créées par
+    # J.A.R.V.I.S. seul : retirées avec lui, sans suivre aucune jonction
+    $bk = Join-Path $JarvisHome 'Sauvegardes'
+    if ((Select-BackupBase $true $true $JarvisHome (Get-ProgramFilesDir) '') -and [IO.Directory]::Exists($bk)) {
+        if (-not (Remove-TreeNoJunction $bk)) { $left += $bk }
     }
     # Uniquement les fichiers créés par JARVIS : un dossier partagé avec d'autres fichiers est conservé
     $rep = Join-Path $JarvisHome 'Rapports'
@@ -4880,10 +5071,50 @@ function Get-LinkVerdict($States) {
     return 'DEAD'
 }
 
+function Get-BusDriveKind($BusType) {
+    # Type de bus d'un lecteur que Windows dit « fixe » (STORAGE_BUS_TYPE) : FIXED pour un disque interne (SCSI 1,
+    # ATAPI 2, ATA 3, RAID 8, SAS 10, SATA 11, espaces de stockage 16, NVMe 17...), OTHER pour ce qui se débranche
+    # ou se démonte (1394 4, USB 7, iSCSI 9, carte SD 12, MMC 13, disque virtuel 14 et 15), UNKNOWN si le bus n'a pas
+    # pu être lu ou vaut 0. Fonction pure, testée en T1.
+    $b = ConvertTo-IntOrNull $BusType
+    if ($null -eq $b -or $b -le 0) { return 'UNKNOWN' }
+    if (@(4, 7, 9, 12, 13, 14, 15) -contains $b) { return 'OTHER' }
+    return 'FIXED'
+}
+
+function Get-DriveBusType([string]$Letter) {
+    # Type de bus du disque qui porte ce lecteur (IOCTL_STORAGE_QUERY_PROPERTY, 0x2D1400, sur \\.\X: ouvert sans
+    # aucun droit de lecture ni d'écriture ; champ BusType à l'octet 28 de STORAGE_DEVICE_DESCRIPTOR, tampons
+    # d'octets : même taille en 32 et en 64 bits). $null si illisible (volume sur plusieurs disques, compilation
+    # refusée). Vérifié le 29/11/2026 sur le PC de Thomas : C: = 17, comme Get-Disk (NVMe).
+    try {
+        if (-not ('JarvisNative.Bus' -as [type])) {
+            Add-NativeType 'Bus' @'
+[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr template);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle h, uint code, byte[] inBuf, uint inSize, byte[] outBuf, uint outSize, out uint returned, IntPtr overlapped);
+'@
+        }
+        $h = [JarvisNative.Bus]::CreateFileW('\\.\' + $Letter + ':', [uint32]0, [uint32]3, [IntPtr]::Zero, [uint32]3, [uint32]0, [IntPtr]::Zero)
+        if ($h.IsInvalid) { return $null }
+        try {
+            $in = New-Object byte[] 12
+            $out = New-Object byte[] 1024
+            $ret = [uint32]0
+            if (-not [JarvisNative.Bus]::DeviceIoControl($h, [uint32]0x2D1400, $in, [uint32]12, $out, [uint32]1024, [ref]$ret, [IntPtr]::Zero)) { return $null }
+            if ($ret -lt 32) { return $null }
+            return [BitConverter]::ToInt32($out, 28)
+        } finally { $h.Dispose() }
+    } catch { return $null }
+}
+
 function Get-DriveKind([string]$Letter) {
     # FIXED (disque interne présent), OTHER (clé USB, carte, DVD, lecteur réseau, disque virtuel), NONE (lettre sans
     # lecteur) ou UNKNOWN. Gardé en mémoire pour le scan : un lecteur réseau hors ligne n'est interrogé qu'une fois, et
     # son type se lit sans contacter le serveur.
+    # v3.33 (relecture du 28/11/2026) : Windows dit « fixe » aussi un disque dur externe USB. Un lien vers un disque
+    # externe débranché, dont la lettre a été reprise par un autre disque externe, aurait été jugé mort. Hors du
+    # disque de Windows, un lecteur « fixe » n'est donc interne que si son bus le dit (Get-DriveBusType) ; bus
+    # illisible = UNKNOWN, rien n'est jugé. Limite : un disque eSATA se présente comme un disque interne.
     if ($null -eq (Get-Variable -Name JarvisDriveKinds -Scope Script -ErrorAction SilentlyContinue)) { $script:JarvisDriveKinds = @{} }
     $l = ([string]$Letter).ToUpperInvariant()
     if ($script:JarvisDriveKinds.ContainsKey($l)) { return $script:JarvisDriveKinds[$l] }
@@ -4893,6 +5124,9 @@ function Get-DriveKind([string]$Letter) {
         if ($t -eq [IO.DriveType]::Fixed) {
             $k = 'FIXED'
             if (-not [IO.Directory]::Exists($l + ':\')) { $k = 'NONE' }
+            elseif (-not [Environment]::GetFolderPath('Windows').StartsWith($l + ':', [StringComparison]::OrdinalIgnoreCase)) {
+                $k = Get-BusDriveKind (Get-DriveBusType $l)
+            }
         }
         elseif ($t -eq [IO.DriveType]::NoRootDirectory) { $k = 'NONE' }
         else { $k = 'OTHER' }
@@ -5501,12 +5735,40 @@ function Test-OwnDirSafe([string]$Path) {
     return (-not ($at -band [IO.FileAttributes]::ReparsePoint))
 }
 
+function Select-BackupBase([bool]$Elevated, [bool]$Installed, [string]$InstallDir, [string]$ProgramFiles, [string]$LocalDir) {
+    # Dossier qui reçoit « Sauvegardes ». v3.33 (relecture du 28/11/2026) : en administrateur et J.A.R.V.I.S. installé
+    # sous « Program Files », c'est le dossier d'installation, que seul un administrateur modifie : un programme du
+    # compte ne peut plus glisser une jonction entre le contrôle du dossier et l'écriture (les fichiers restent
+    # lisibles par le compte, pour remettre un lien). Sinon (copie non installée, sans droits admin, dossier
+    # d'installation ailleurs) : <dossier Local du compte>\JARVIS, comme avant. '' si rien n'est connu. Pure, T1.
+    if ($Elevated -and $Installed -and $InstallDir -and $ProgramFiles) {
+        $pf = $ProgramFiles.TrimEnd('\') + '\'
+        $dir = $InstallDir.TrimEnd('\')
+        if ($dir.Length -gt $pf.Length -and $dir.StartsWith($pf, [StringComparison]::OrdinalIgnoreCase) -and $dir -notmatch '\\\.\.(\\|$)') { return $dir }
+    }
+    if ($LocalDir) { return ($LocalDir.TrimEnd('\') + '\JARVIS') }
+    return ''
+}
+
+function Get-BackupBase {
+    # Dossier de base des sauvegardes pour ce lancement (Select-BackupBase). Variables du programme absentes (banc
+    # d'essai qui ne charge que les fonctions) : dossier du compte.
+    $elev = $false
+    try { $elev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { $elev = $false }
+    $inst = $false
+    $dir = ''
+    $vi = Get-Variable -Name JarvisInstalled -Scope Script -ErrorAction SilentlyContinue
+    $vh = Get-Variable -Name JarvisHome -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $vi -and $null -ne $vh) { $inst = [bool]$vi.Value; $dir = [string]$vh.Value }
+    return (Select-BackupBase $elev $inst $dir ([string](Get-ProgramFilesDir)) (Get-AccountDir 'Local'))
+}
+
 function New-DeadLinkBackupDir {
-    # %LOCALAPPDATA%\JARVIS\Sauvegardes\AAAAMMJJ_HHMMSS (dossier du profil demandé à Windows, règle 33), refusé si un
-    # dossier de la chaîne est une jonction ou un lien, avant comme après sa création. $null = rien ne sera retiré.
-    $base = [Environment]::GetFolderPath('LocalApplicationData')
-    if (-not $base) { return $null }
-    $j = Join-Path $base 'JARVIS'
+    # <base>\Sauvegardes\AAAAMMJJ_HHMMSS, où <base> est le dossier d'installation (en administrateur, installé) ou
+    # <dossier Local du compte>\JARVIS (Get-BackupBase, v3.33), refusé si un dossier de la chaîne est une jonction ou
+    # un lien, avant comme après sa création. $null = rien ne sera retiré.
+    $j = Get-BackupBase
+    if (-not $j) { return $null }
     $s = Join-Path $j 'Sauvegardes'
     $d = Join-Path $s (Get-Date -Format 'yyyyMMdd_HHmmss')
     foreach ($p in @($j, $s, $d)) { if (-not (Test-OwnDirSafe $p)) { return $null } }
@@ -5974,10 +6236,30 @@ function Test-SameAccount([string]$SessionUser, [string]$ProcessUser) {
     # Le compte de la session ouverte à l'écran (« PC\Marie ») est-il celui sous lequel JARVIS tourne ?
     # Après une élévation avec le mot de passe d'un autre compte, non : HKCU est alors le profil de cet autre
     # compte. Session inconnue (connexion à distance) : on ne peut pas dire qu'il diffère.
-    $s = (([string]$SessionUser).Trim() -split '\\')[-1]
-    $u = (([string]$ProcessUser).Trim() -split '\\')[-1]
+    # v3.33 (relecture du 28/11/2026) : quand les deux noms portent un domaine ou un nom de PC, il est comparé aussi
+    # (« DOMAINE\Marie » n'est pas le compte local « PC\Marie »). Fonction pure, testée en T1.
+    $sf = ([string]$SessionUser).Trim()
+    $uf = ([string]$ProcessUser).Trim()
+    $s = ($sf -split '\\')[-1]
+    $u = ($uf -split '\\')[-1]
     if ($s -eq '' -or $u -eq '') { return $true }
-    return ($s -eq $u)
+    if ($s -ne $u) { return $false }
+    if ($sf.Contains('\') -and $uf.Contains('\')) {
+        $sd = ($sf -split '\\')[0]
+        $ud = ($uf -split '\\')[0]
+        if ($sd -ne '' -and $ud -ne '' -and $sd -ne $ud) { return $false }
+    }
+    return $true
+}
+
+function Get-ProcessAccountName {
+    # Compte qui exécute J.A.R.V.I.S., avec son domaine ou son nom de PC (« PC\Marie »), lu dans le jeton du processus ;
+    # à défaut le nom seul.
+    try {
+        $n = [string][Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ($n) { return $n }
+    } catch { return [Environment]::UserName }
+    return [Environment]::UserName
 }
 
 function Convert-NvidiaVersion([string]$Version) {
@@ -7085,7 +7367,7 @@ function Get-HostsState {
 function Get-ProxyState {
     # Le proxy est un réglage par compte : après une élévation sous un autre compte, HKCU n'est pas celui de l'utilisateur
     $sess = [string](Get-CimInstance Win32_ComputerSystem).UserName
-    if (-not (Test-SameAccount $sess ([Environment]::UserName))) { return [pscustomobject]@{ State = 'OTHERUSER'; Detail = '' } }
+    if (-not (Test-SameAccount $sess (Get-ProcessAccountName))) { return [pscustomobject]@{ State = 'OTHERUSER'; Detail = '' } }
     $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     $en = Get-RegValueSafe $k 'ProxyEnable'
     if (-not $en.Ok) { return [pscustomobject]@{ State = 'UNKNOWN'; Detail = '' } }
@@ -8387,6 +8669,94 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($size -eq $want) ('taille {0} au lieu de {1}' -f $size, $want)
         '{0} octets ({1} bits)' -f $size, ([IntPtr]::Size * 8)
     }
+    Test-Case 'Premier plan : onglet affiché d''une fenêtre à onglets' {
+        # Titres relevés le 29/11/2026 dans Windows Terminal 1.25 (PC de Thomas)
+        $j = 'J.A.R.V.I.S. // System Check-up'
+        $cases = @(
+            @($j, $j, $true),
+            @(('Administrateur : ' + $j), $j, $true),
+            @($j, ('Administrateur : ' + $j), $true),
+            @(('Administrator: ' + $j), $j, $true),
+            @('Temoin', $j, $false),
+            @('Windows PowerShell', $j, $false),
+            @(('Autre ' + $j), $j, $false),
+            @('up', $j, $false),
+            @('', $j, $false),
+            @($j, '', $false),
+            @('   ', '   ', $false)
+        )
+        $n = 0
+        foreach ($c in $cases) {
+            $got = Test-TabShown ([string]$c[0]) ([string]$c[1])
+            Assert-True ($got -eq $c[2]) ('fenêtre « {0} », console « {1} » : {2}' -f $c[0], $c[1], $got)
+            $n++
+        }
+        Assert-True ((Test-TabShown $null $null) -eq $false) 'titres absents'
+        ('{0}/{0} cas' -f $n)
+    }
+    Test-Case 'Restes : disque interne ou externe d''après son bus' {
+        $cases = @(
+            @(17, 'FIXED'), @(11, 'FIXED'), @(3, 'FIXED'), @(8, 'FIXED'), @(10, 'FIXED'), @(16, 'FIXED'), @(1, 'FIXED'),
+            @(7, 'OTHER'), @(4, 'OTHER'), @(9, 'OTHER'), @(12, 'OTHER'), @(13, 'OTHER'), @(14, 'OTHER'), @(15, 'OTHER'),
+            @(0, 'UNKNOWN'), @(-1, 'UNKNOWN'), @('abc', 'UNKNOWN'), @('', 'UNKNOWN')
+        )
+        $n = 0
+        foreach ($c in $cases) {
+            $got = Get-BusDriveKind $c[0]
+            Assert-True ($got -eq $c[1]) ('bus {0} : {1} au lieu de {2}' -f $c[0], $got, $c[1])
+            $n++
+        }
+        Assert-True ((Get-BusDriveKind $null) -eq 'UNKNOWN') 'bus illisible'
+        # Le disque de Windows ne passe pas par la lecture du bus : il se juge partout
+        $sys = [Environment]::GetFolderPath('Windows').Substring(0, 1)
+        Assert-True ((Get-DriveKind $sys) -eq 'FIXED') ('disque de Windows : ' + (Get-DriveKind $sys))
+        ('{0}/{0} cas' -f $n)
+    }
+    Test-Case 'Compilation : dossier temporaire en administrateur' {
+        Assert-True ((Get-CompileTempDir $true 'C:\Windows') -eq 'C:\Windows\Temp') 'administrateur'
+        Assert-True ((Get-CompileTempDir $true 'D:\Win\') -eq 'D:\Win\Temp') 'barre finale'
+        Assert-True ((Get-CompileTempDir $false 'C:\Windows') -eq '') 'sans droits admin : dossier du compte'
+        Assert-True ((Get-CompileTempDir $true '') -eq '') 'dossier Windows inconnu'
+        # La compilation elle-même, par le vrai chemin (dossier du compte ou <Windows>\Temp selon les droits)
+        Assert-True (Initialize-NativeFocus) 'fonctions de Windows non chargées'
+        Assert-True ($null -ne (Get-DriveBusType ([Environment]::GetFolderPath('Windows').Substring(0, 1)))) 'bus du disque de Windows illisible'
+        '4 cas, compilation réussie'
+    }
+    Test-Case 'Dossiers du compte : profil inscrit par Windows, choix selon les droits' {
+        Assert-True ((Resolve-ProfileImagePath 'C:\Users\Marie' 'C:\Windows') -eq 'C:\Users\Marie') 'chemin simple'
+        Assert-True ((Resolve-ProfileImagePath '%SystemDrive%\Users\Marie Dupont\' 'D:\Windows') -eq 'D:\Users\Marie Dupont') 'variable du lecteur de Windows'
+        Assert-True ((Resolve-ProfileImagePath '%USERPROFILE%\x' 'C:\Windows') -eq '') 'autre variable acceptée'
+        Assert-True ((Resolve-ProfileImagePath 'C:\Users\%USERNAME%' 'C:\Windows') -eq '') 'variable au milieu acceptée'
+        Assert-True ((Resolve-ProfileImagePath '\\serveur\profils\Marie' 'C:\Windows') -eq '') 'chemin réseau accepté'
+        Assert-True ((Resolve-ProfileImagePath '' 'C:\Windows') -eq '') 'valeur vide'
+        Assert-True ((Resolve-ProfileImagePath '%SystemDrive%\Users\Marie' '') -eq '') 'dossier Windows inconnu'
+        $p = 'C:\Users\Marie\AppData\Local'
+        Assert-True ((Select-AccountDir $true 'C:\faux\L' $p 'C:\faux\AppData\Local') -eq $p) 'administrateur : la variable passe avant le profil inscrit'
+        Assert-True ((Select-AccountDir $true 'C:\faux\L' '' 'C:\Shell') -eq 'C:\Shell') 'administrateur, profil illisible'
+        Assert-True ((Select-AccountDir $true 'C:\env' '' '') -eq 'C:\env') 'administrateur, dernier recours'
+        Assert-True ((Select-AccountDir $false 'C:\essai\L' $p 'C:\Shell') -eq 'C:\essai\L') 'sans droits admin : dossier d''essai ignoré'
+        Assert-True ((Select-AccountDir $false '' '' 'C:\Shell') -eq 'C:\Shell') 'sans droits admin, variable absente'
+        Assert-True ((Select-AccountDir $false '' '' '') -eq '') 'rien de connu'
+        # Sur ce PC : le profil inscrit existe, et sans redirection il porte le dossier Local que Windows donne
+        $root = Get-ProfileRoot
+        Assert-True ($root -ne '' -and [IO.Directory]::Exists($root)) ('profil inscrit illisible ou absent : « ' + $root + ' »')
+        Assert-True ((Get-AccountDir 'Local') -ne '' -and (Get-AccountDir 'Roaming') -ne '') 'dossier du compte vide'
+        '13 cas, profil lu'
+    }
+    Test-Case 'Liens morts : emplacement des sauvegardes' {
+        $pf = 'C:\Program Files'
+        $loc = 'C:\Users\Marie\AppData\Local'
+        Assert-True ((Select-BackupBase $true $true 'C:\Program Files\JARVIS' $pf $loc) -eq 'C:\Program Files\JARVIS') 'administrateur, installé : dossier d''installation'
+        Assert-True ((Select-BackupBase $true $true 'c:\program files\JARVIS\' ($pf + '\') $loc) -eq 'c:\program files\JARVIS') 'casse et barre finale'
+        Assert-True ((Select-BackupBase $false $true 'C:\Program Files\JARVIS' $pf $loc) -eq ($loc + '\JARVIS')) 'sans droits admin : dossier du compte'
+        Assert-True ((Select-BackupBase $true $false 'C:\Users\Marie\Downloads' $pf $loc) -eq ($loc + '\JARVIS')) 'copie non installée'
+        Assert-True ((Select-BackupBase $true $true 'C:\Outils\JARVIS' $pf $loc) -eq ($loc + '\JARVIS')) 'installé hors de Program Files (dossier modifiable)'
+        Assert-True ((Select-BackupBase $true $true 'C:\Program Files' $pf $loc) -eq ($loc + '\JARVIS')) 'Program Files lui-même'
+        Assert-True ((Select-BackupBase $true $true 'C:\Program Files\..\Outils' $pf $loc) -eq ($loc + '\JARVIS')) 'chemin qui remonte'
+        Assert-True ((Select-BackupBase $true $true 'C:\Program FilesX\JARVIS' $pf $loc) -eq ($loc + '\JARVIS')) 'dossier au nom voisin'
+        Assert-True ((Select-BackupBase $true $true '' '' '') -eq '') 'rien de connu'
+        '9 cas'
+    }
     Test-Case 'SFC : fichiers remis lus dans CBS.log' {
         # Lignes réelles de PC-LV le 21/11/2026 (SFC lancé vers 17 h 02), espaces d'origine
         $pre = 'Info                  CSI    '
@@ -8957,7 +9327,10 @@ function Invoke-SelfTestAnalyzers {
         Assert-True (Test-SameAccount 'PC-SALON\Marie' 'marie') 'même compte non reconnu'
         Assert-True (-not (Test-SameAccount 'PC-SALON\Marie' 'AdminPapa')) 'élévation sous un autre compte non vue'
         Assert-True (Test-SameAccount '' 'Marie') 'session inconnue prise pour un autre compte'
-        '15/15 cas'
+        Assert-True (Test-SameAccount 'PC-SALON\Marie' 'pc-salon\marie') 'même compte, noms complets, non reconnu'
+        Assert-True (-not (Test-SameAccount 'DOMAINE\Marie' 'PC-SALON\Marie')) 'même prénom dans un autre domaine pris pour le même compte'
+        Assert-True (-not (Test-SameAccount 'PC-SALON\Marie' 'PC-SALON\AdminPapa')) 'autre compte du même PC non vu'
+        '18/18 cas'
     }
     Test-Case 'Defender : résultat de l''analyse rapide' {
         $t0 = [datetime]'2026-11-19T10:00:00'
@@ -10490,7 +10863,7 @@ function Invoke-SelfTest {
         'modification réservée aux administrateurs'
     }
     Test-Case 'Profil utilisateur (%APPDATA%\JARVIS)' {
-        $d = Join-Path $env:APPDATA 'JARVIS'
+        $d = $CfgDir
         if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
         $f = Join-Path $d '.jarvis_write_test'
         Set-Content -Path $f -Value 'ok' -ErrorAction Stop
@@ -11697,7 +12070,7 @@ if ($null -eq $stq -or -not $stq.Ok) {
     if ($stq -and $stq.Error) { $why = Cut $stq.Error 45 }
     Write-Status 'Applications du Store' ('lecture impossible (' + $why + ')') 'INFO'
     Write-Sub 'Vérifie toi-même : Microsoft Store > Bibliothèque > Obtenir les mises à jour'
-} elseif (-not (Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) ([Environment]::UserName))) {
+} elseif (-not (Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) (Get-ProcessAccountName))) {
     # Le Store est propre à chaque compte : après une élévation sous un autre compte, ce serait le sien
     Write-Status 'Applications du Store' 'non lues : J.A.R.V.I.S. tourne sous un autre compte que le tien' 'INFO'
     Write-Sub 'Vérifie toi-même : Microsoft Store > Bibliothèque > Obtenir les mises à jour'
@@ -12513,7 +12886,7 @@ if ($isLaptop) {
 
 # v3.26 (constat V11) : seuls les programmes actifs comptent, ceux désactivés dans le Gestionnaire des tâches à part
 # Élevé sous un autre compte (mot de passe d'un autre administrateur) : partie commune seulement (relecture v3.26)
-$stSame = Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) ([Environment]::UserName)
+$stSame = Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) (Get-ProcessAccountName)
 $stEntries = Get-StartupEntries -MachineOnly:(-not $stSame)
 $stLbl = 'Programmes au démarrage'
 if (-not $stSame) {
@@ -12673,7 +13046,7 @@ $script:CleanTargets = @()
 # Élévation sous un autre compte (enfant aidé par un parent) : %TEMP%, corbeille et vidages d'applications sont
 # ceux du compte qui a validé les droits admin. Sa corbeille n'est jamais proposée : ses fichiers ne sont pas les tiens.
 $script:CleanUser = $null
-if (-not (Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) ([Environment]::UserName))) {
+if (-not (Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) (Get-ProcessAccountName))) {
     $script:CleanUser = [Environment]::UserName
 }
 
@@ -12920,7 +13293,7 @@ Write-Section '13' 'Restes de programmes'
 
 # Élevé sous un autre compte : la partie du compte (HKCU, menu Démarrer et dossier Démarrage du compte, %LOCALAPPDATA%)
 # serait celle de cet autre compte, elle n'est pas lue (même règle qu'en section 08)
-$rpSame = Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) ([Environment]::UserName)
+$rpSame = Test-SameAccount ([string](Get-CimInstance Win32_ComputerSystem).UserName) (Get-ProcessAccountName)
 $script:RemnantOtherUser = -not $rpSame
 $rpVars = Get-JarvisEnvTable $rpSame
 $rpShell = $null
