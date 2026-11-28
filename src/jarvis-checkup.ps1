@@ -711,7 +711,9 @@ function Read-Answer([string]$Prompt) {
         if ($null -eq $a) { Write-Host ($Prompt + ' : [annulé, fin de l''entrée]') -ForegroundColor DarkGray }
         return $a
     }
-    $null = Request-Attention   # fenêtre remise devant sans prendre le clavier (v3.26)
+    # Fenêtre remise devant sans prendre le clavier (v3.26). v3.33 : si la fenêtre rouverte a pris le clavier malgré
+    # tout (TAKEN), les touches tapées entre-temps pour une autre fenêtre ne doivent pas répondre à la question
+    if ((Request-Attention) -eq 'TAKEN') { Clear-KeyBuffer }
     Write-Host ($Prompt + ' : ') -NoNewline
     $sb = New-Object System.Text.StringBuilder
     try {
@@ -2134,9 +2136,19 @@ function Set-JarvisConfigValue([string]$Key, $Value) {
     try {
         $h = Get-JarvisConfig
         if ($null -eq $Value) { $h.Remove($Key) } else { $h[$Key] = $Value }
+        # v3.33 (relecture du 28/11/2026) : le dossier est dans le profil, modifiable par tout programme du compte, et
+        # J.A.R.V.I.S. y écrit en administrateur. Refusé si le dossier est une jonction ou un lien, avant comme après sa
+        # création ; fichier voisin au nom imprévisible, créé neuf (CreateNew ne suit aucun lien posé à l'avance).
+        if (-not (Test-OwnDirSafe $CfgDir)) { return $false }
         if (-not (Test-Path -LiteralPath $CfgDir)) { New-Item -ItemType Directory -Path $CfgDir -Force -ErrorAction Stop | Out-Null }
-        $tmp = $CfgFile + '.tmp'
-        ([pscustomobject]$h) | ConvertTo-Json | Set-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction Stop
+        if (-not (Test-OwnDirSafe $CfgDir)) { return $false }
+        $tmp = $CfgFile + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+        $json = [string](([pscustomobject]$h) | ConvertTo-Json)
+        $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            [byte[]]$bytes = (New-Object Text.UTF8Encoding $true).GetPreamble() + [Text.Encoding]::UTF8.GetBytes($json + "`r`n")
+            $fs.Write($bytes, 0, $bytes.Length)
+        } finally { $fs.Dispose() }
         Move-Item -LiteralPath $tmp -Destination $CfgFile -Force -ErrorAction Stop
         $back = Get-JarvisConfig
         if ($null -eq $Value) { return (-not $back.ContainsKey($Key)) }
@@ -5498,17 +5510,41 @@ function New-DeadLinkBackupDir {
     $s = Join-Path $j 'Sauvegardes'
     $d = Join-Path $s (Get-Date -Format 'yyyyMMdd_HHmmss')
     foreach ($p in @($j, $s, $d)) { if (-not (Test-OwnDirSafe $p)) { return $null } }
+    # v3.33 : un dossier du jour déjà là n'est pas le nôtre (nom prévisible à la seconde, posé à l'avance)
+    if ([IO.Directory]::Exists($d) -or [IO.File]::Exists($d)) { return $null }
     try { [void][IO.Directory]::CreateDirectory($d) } catch { return $null }
-    foreach ($p in @($j, $s, $d)) { if (-not (Test-OwnDirSafe $p)) { return $null } }
-    if (-not [IO.Directory]::Exists($d)) { return $null }
+    if (-not (Test-BackupDirSafe $d)) { return $null }
     return $d
+}
+
+function Test-BackupDirSafe([string]$Dir) {
+    # v3.33 (relecture du 28/11/2026) : le dossier de sauvegarde est dans le profil et J.A.R.V.I.S. y écrit en
+    # administrateur pendant tout le retrait. Recontrôlé avant chaque écriture : il existe, et ni lui ni les deux
+    # dossiers au-dessus (Sauvegardes, JARVIS) ne sont devenus une jonction ou un lien.
+    if (-not $Dir) { return $false }
+    $s = Split-Path -Parent $Dir
+    if (-not $s) { return $false }
+    $j = Split-Path -Parent $s
+    if (-not $j) { return $false }
+    foreach ($p in @($j, $s, $Dir)) { if (-not (Test-OwnDirSafe $p)) { return $false } }
+    return [IO.Directory]::Exists($Dir)
+}
+
+function Write-NewFile([string]$Path, [string]$Text, [Text.Encoding]$Encoding) {
+    # Écrit un fichier qui ne doit pas exister : CreateNew échoue s'il existe et ne suit aucun lien posé à ce nom
+    # (v3.33). Marque de l'encodage en tête, comme WriteAllText.
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        [byte[]]$bytes = $Encoding.GetPreamble() + $Encoding.GetBytes($Text)
+        $fs.Write($bytes, 0, $bytes.Length)
+    } finally { $fs.Dispose() }
 }
 
 function Write-BackupFile([string]$Path, [string]$Text) {
     # Fichier de sauvegarde écrit en UTF-16 avec BOM (.reg, .xml de tâche) puis relu : $true seulement s'il est identique
     try {
-        if ([IO.File]::Exists($Path)) { return $false }
-        [IO.File]::WriteAllText($Path, $Text, [Text.Encoding]::Unicode)
+        if (-not (Test-BackupDirSafe (Split-Path -Parent $Path))) { return $false }
+        Write-NewFile $Path $Text ([Text.Encoding]::Unicode)
         return ([IO.File]::ReadAllText($Path, [Text.Encoding]::Unicode) -ceq $Text)
     } catch { return $false }
 }
@@ -5571,6 +5607,7 @@ function Remove-DeadShortcut($Item, [string]$BackupDir, [int]$Index, $Roots, $Sh
         if ($v -eq 'OK') { return 'BACK' }
         if ($v -ne 'DEAD') { return 'SKIP:cible illisible ou sur un lecteur externe' }
         $file = Join-Path $BackupDir ('{0:D2}_raccourci_{1}.lnk' -f $Index, (Get-SafeFileName ([IO.Path]::GetFileNameWithoutExtension($p))))
+        if (-not (Test-BackupDirSafe $BackupDir)) { return 'FAIL:dossier de sauvegarde modifié, rien n''a été retiré' }
         [IO.File]::Copy($p, $file, $false)
         $a = [IO.File]::ReadAllBytes($p)
         $b = [IO.File]::ReadAllBytes($file)
@@ -5627,7 +5664,8 @@ function Remove-DeadTask($Item, [string]$BackupDir, [int]$Index, $Vars, [string]
 function Get-DeadLinkNamesText($Items) {
     # « Foo », « Mod Organizer » et 2 autre(s) : noms des liens morts proposés au retrait. Fonction pure.
     $all = @(@($Items) | Where-Object { $null -ne $_ })
-    $names = @($all | Select-Object -First 3 | ForEach-Object { '« ' + (Cut ([string]$_.Name) 30) + ' »' })
+    # v3.33 : un nom de valeur Run peut contenir des caractères de contrôle (séquence d'échappement de la console)
+    $names = @($all | Select-Object -First 3 | ForEach-Object { '« ' + (Cut (ConvertTo-DisplayText ([string]$_.Name)) 30) + ' »' })
     $t = $names -join ', '
     if ($all.Count -gt 3) { $t += (' et {0} autre(s)' -f ($all.Count - 3)) }
     return $t
@@ -5687,8 +5725,11 @@ function Invoke-DeadLinkCleanup {
     $rf = Join-Path $dir 'LISEZMOI.txt'
     $ok = $false
     try {
-        [IO.File]::WriteAllLines($rf, [string[]]$readme, (New-Object System.Text.UTF8Encoding $true))
-        $ok = ([IO.File]::ReadAllLines($rf, [Text.Encoding]::UTF8).Count -eq $readme.Count)
+        # v3.33 : dossier recontrôlé, fichier créé neuf comme les sauvegardes
+        if (Test-BackupDirSafe $dir) {
+            Write-NewFile $rf ((([string[]]$readme) -join "`r`n") + "`r`n") (New-Object System.Text.UTF8Encoding $true)
+            $ok = ([IO.File]::ReadAllLines($rf, [Text.Encoding]::UTF8).Count -eq $readme.Count)
+        }
     } catch { $ok = $false }
     Write-Sub ('Sauvegarde : ' + $dir)
     if ($ok) { Write-Sub 'Pour remettre un lien : LISEZMOI.txt, dans ce dossier, explique comment.' }
@@ -7144,7 +7185,11 @@ function Invoke-DefenderQuickScan {
 
 function Update-Report([string]$File, [string[]]$Lines) {
     # Réécrit le rapport déjà enregistré pour y ajouter le résultat des actions ; $true seulement si relu
+    # v3.33 (relecture du 28/11/2026) : la réécriture arrive parfois des dizaines de minutes après l'enregistrement
+    # (réparation, mises à jour) ; le dossier et le fichier sont recontrôlés juste avant (ni jonction ni lien).
     try {
+        if (-not (Test-ReportDirSafe (Split-Path -Parent $File))) { return $false }
+        if (-not (Test-PlainFile $File)) { return $false }
         $Lines | Set-Content -LiteralPath $File -Encoding UTF8 -ErrorAction Stop
         return ((Get-Item -LiteralPath $File -ErrorAction Stop).Length -gt 0)
     } catch { return $false }
@@ -7302,7 +7347,7 @@ function Read-WindowsUpdateMenu([bool]$CanInstall) {
 
 function Get-StoreNamesText {
     # Noms des applications du Store à mettre à jour, pour la liste et pour la question
-    return (Cut ((@($script:StoreItems) | ForEach-Object { $_.Name }) -join ', ') 80)
+    return (Cut (ConvertTo-DisplayText ((@($script:StoreItems) | ForEach-Object { $_.Name }) -join ', ')) 80)
 }
 
 function Read-MaintenanceItem($Item) {
@@ -9902,7 +9947,12 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($txt.Contains('01_demarrage_Foo.reg') -and $txt.Contains('03_tache_Maj.xml')) 'fichier absent du mode d''emploi'
         Assert-True ($txt.Contains('C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Mod Organizer sous le nom Mod Organizer.lnk')) 'dossier et nom du raccourci absents'
         Assert-True ($txt -match 'double-clic' -and $txt -match 'Importer une tâche' -and $txt -match 'désinstalles') 'consigne de remise absente'
-        '8/8 cas'
+        # v3.33 : noms affichés dans la question, sans caractère de contrôle (un nom de valeur Run peut en contenir)
+        $esc = [string][char]27
+        $shown = Get-DeadLinkNamesText @([pscustomobject]@{ Name = ('Jeu' + $esc + '[2J') }, [pscustomobject]@{ Name = 'Mod Organizer' }, $null)
+        Assert-True ($shown.IndexOf($esc) -lt 0 -and $shown -match 'Jeu\[2J' -and $shown -match 'Mod Organizer') ('caractère de contrôle affiché : ' + $shown)
+        Assert-True ((Get-DeadLinkNamesText @(1..5 | ForEach-Object { [pscustomobject]@{ Name = ('A' + $_) } })) -match 'et 2 autre\(s\)$') 'reste non compté'
+        '10/10 cas'
     }
 
     # v3.31 (lot 4) : rappel de check-up par notification
