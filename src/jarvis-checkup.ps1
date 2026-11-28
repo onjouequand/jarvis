@@ -6339,10 +6339,13 @@ function Get-RegValueSafe([string]$Path, [string]$Name) {
 }
 
 # ------------------------------------------------------------------
-# Version de Windows encore maintenue ? (v3.28) Dates relues le 26/11/2026, puis le 27/11/2026 (v3.29, inchangées) :
-# « Windows 11 release information » (révisée le 19/11/2026) et « lifecycle » de chaque produit (fin de 24H2
-# Famille/Pro : 13/10/2026). À relire à chaque montée de version (règle 13) : un an après AsOf, une version
-# encore maintenue dans la table devient « non vérifiable » plutôt qu'un OK donné de mémoire.
+# Version de Windows encore maintenue ? (v3.28) Dates relues le 26/11/2026, puis le 27/11/2026 (v3.29, inchangées),
+# puis le 28/11/2026 (v3.31, inchangées : « Windows 11 release information » révisée le 19/11/2026, pages « lifecycle »
+# révisées les 29/09 et 06/10/2026, page ESU grand public « through October 12, 2027 ») : « Windows 11 release
+# information » et « lifecycle » de chaque produit (fin de 24H2 Famille/Pro : 13/10/2026 ; les pages « lifecycle »
+# écrivent l'heure de fin en temps universel, souvent le lendemain à 06:59:59). À relire à chaque montée de version
+# (règle 13) : un an après AsOf, une version encore maintenue dans la table devient « non vérifiable » plutôt qu'un OK
+# donné de mémoire.
 # ------------------------------------------------------------------
 function ConvertFrom-RegFileTime($High, $Low) {
     # Date rangée dans deux valeurs DWORD du registre (InstallTimeHigh et InstallTimeLow du magasin des composants).
@@ -6419,7 +6422,7 @@ function Get-WindowsLifecycleTable {
     # révision de 6575 ou plus prouve que le PC a reçu un correctif ESU. Relevé sur PC-LV (Windows 10 Famille
     # inscrit) le 27/11/2026 : 19045.7846, cumulative de novembre 2026 (KB5131096) installée le 21/11/2026.
     return [pscustomobject]@{
-        AsOf = [datetime]::ParseExact('2026-11-27', 'yyyy-MM-dd', $inv)
+        AsOf = [datetime]::ParseExact('2026-11-28', 'yyyy-MM-dd', $inv)
         EsuEnd = [datetime]::ParseExact('2027-10-12', 'yyyy-MM-dd', $inv)
         EsuFirstUbr = 6575
         Rows = @($list)
