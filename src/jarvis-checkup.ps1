@@ -1,5 +1,5 @@
 ﻿<#
-    J.A.R.V.I.S. // Check-up système v3.30
+    J.A.R.V.I.S. // Check-up système v3.31
     -----------------------------------------------------------------
     Modules :
       [01] Système        : version Windows, uptime, redémarrage en attente
@@ -212,7 +212,7 @@ if (-not $PSCommandPath -and $env:JARVIS_SELF -and $env:JARVIS_ARGS) {
 # ------------------------------------------------------------------
 # Identité du programme et emplacement
 # ------------------------------------------------------------------
-$JarvisVersion = '3.30'
+$JarvisVersion = '3.31'
 $JarvisSelf = $env:JARVIS_SELF                     # défini par JARVIS.cmd
 if (-not $JarvisSelf) { $JarvisSelf = $PSCommandPath }  # lancement direct du .ps1
 $JarvisHome = $null
@@ -237,6 +237,13 @@ $CfgFile  = Join-Path $CfgDir 'config.json'
 $RegKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JARVIS'
 $StartLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'JARVIS.lnk'
 $DeskLnk  = Join-Path ([Environment]::GetFolderPath('Desktop')) 'JARVIS.lnk'
+# Rappel de check-up par notification (v3.31) : nom des notifications dans le registre du compte, icône dessinée par
+# JARVIS dans son dossier du profil (retirée avec lui à la désinstallation)
+$ReminderAppId = 'JARVIS.CheckUp'
+$ReminderKey   = 'HKCU:\Software\Classes\AppUserModelId\' + $ReminderAppId
+# Réglages que Windows crée à la première notification (retirés aussi à la désinstallation)
+$ReminderSettingsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\' + $ReminderAppId
+$ReminderIcon  = Join-Path $env:LOCALAPPDATA 'JARVIS\rappel.png'
 
 $ErrorActionPreference = 'SilentlyContinue'
 # v3.25 (relecture du lot D) : entrée redirigée (scan d'essai de GitHub, banc d'essai), les erreurs du programme lui-même
@@ -372,7 +379,7 @@ function Show-Banner {
         foreach ($l in $plain) { Write-Host $l -ForegroundColor Cyan; Pause-Ms 70 }
         Write-Host ''
         Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-        Write-Host '      module check-up v3.30' -ForegroundColor DarkGray
+        Write-Host '      module check-up v3.31' -ForegroundColor DarkGray
         Write-Host ''
         return
     }
@@ -392,7 +399,7 @@ function Show-Banner {
     }
     Write-Host ''
     Write-Host '      Just A Rather Very Intelligent System' -ForegroundColor DarkGray
-    Write-Host '      module check-up v3.30' -ForegroundColor DarkGray
+    Write-Host '      module check-up v3.31' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -738,10 +745,15 @@ function Get-YesNo($Answer, [bool]$DefaultYes = $false) {
 function Read-YesNo([string]$Prompt, [switch]$DefaultYes) {
     # Toute question oui/non passe par ici : $true = oui, $false = non ou annulation.
     # Une réponse qui n'est ni oui ni non ne vaut jamais accord : la question est reposée.
+    # v3.31 : $script:YesNoCancelled dit si la réponse était une annulation (Échap, Ctrl+C, fin de l'entrée), pour
+    # une question qu'il vaut mieux reposer plus tard que mémoriser comme un non (rappel de check-up)
+    $script:YesNoCancelled = $false
     $suffix = ' [o/N]'
     if ($DefaultYes) { $suffix = ' [O/n]' }
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
-        $v = Get-YesNo (Read-Answer ($Prompt + $suffix)) ([bool]$DefaultYes)
+        $ans = Read-Answer ($Prompt + $suffix)
+        if ($null -eq $ans) { $script:YesNoCancelled = $true }
+        $v = Get-YesNo $ans ([bool]$DefaultYes)
         if ($v -eq 'YES') { return $true }
         if ($v -eq 'NO') { return $false }
         Write-Host '   [!] Réponse non comprise : tape o (oui) ou n (non), puis Entrée.' -ForegroundColor Yellow
@@ -2092,6 +2104,300 @@ function Set-JarvisConfigValue([string]$Key, $Value) {
 }
 
 # ------------------------------------------------------------------
+# Rappel de check-up par notification (v3.31, lot 4 du plan « entretien »)
+# ------------------------------------------------------------------
+# Décision de Thomas du 26/11/2026 : un rappel par notification de Windows, sans tâche planifiée ni programme qui
+# tourne. Les notifications sont programmées auprès de Windows au nom de J.A.R.V.I.S. (identifiant JARVIS.CheckUp,
+# inscrit dans HKCU\Software\Classes\AppUserModelId). Essais du 28/11/2026, fenêtre administrateur : nom affiché,
+# notification programmée livrée à l'heure (Windows 11 26H2 et Windows 10 22H2), même après un redémarrage
+# (Windows 11) ; un clic ouvre le raccourci du menu Démarrer sous Windows 11, rien sous Windows 10. Le réglage
+# « notifications autorisées » se lit vide juste après la création de la clé : ne pas en conclure qu'elles sont coupées.
+
+function Get-ReminderDecision($Saved, [bool]$Installed) {
+    # Ce que fait la fin du scan. NONE : JARVIS non installé (le rappel renvoie au menu Démarrer et la désinstallation
+    # le retire) ; ON / OFF : réponse mémorisée (config.json, Reminder) ; ASK : question jamais répondue.
+    # Fonction pure, T1.
+    if (-not $Installed) { return 'NONE' }
+    $s = ([string]$Saved).Trim().ToLowerInvariant()
+    if ($s -eq 'on') { return 'ON' }
+    if ($s -eq 'off') { return 'OFF' }
+    return 'ASK'
+}
+
+function Get-ReminderSchedule([datetime]$ScanTime) {
+    # Dates des 4 rappels (30, 32, 35 et 40 jours après le scan ; un nouveau scan les remplace), à l'heure du scan
+    # ramenée entre 10 h et 20 h : un scan de nuit ne donne pas un rappel de nuit. Heure de l'horloge, changement
+    # d'heure compris (la date et l'heure sont posées, pas une durée ajoutée). Fonction pure, T1.
+    $h = $ScanTime.Hour
+    $m = $ScanTime.Minute
+    if ($h -lt 10) { $h = 10; $m = 0 }
+    elseif ($h -ge 20) { $h = 20; $m = 0 }
+    $day = $ScanTime.Date
+    return @(@(30, 32, 35, 40) | ForEach-Object { $day.AddDays($_).AddHours($h).AddMinutes($m) })
+}
+
+function Get-ReminderLinkUri([string]$LnkPath) {
+    # Lien du rappel vers le raccourci du menu Démarrer, ou '' : seulement pour un chemin local tout en ASCII, sans « % »
+    # ni « # ». Relecture du 28/11/2026 : un profil accentué donne file:///C:/Users/H%C3%A9l%C3%A8ne/..., que Windows
+    # n'a pas été vu décoder ; sans lien, le texte dit où ouvrir J.A.R.V.I.S. Fonction pure, T1.
+    if (-not $LnkPath -or $LnkPath -notmatch '^[A-Za-z]:\\') { return '' }
+    if ($LnkPath -match '[^\x20-\x7E]' -or $LnkPath -match '[%#]') { return '' }
+    try { return ([Uri]$LnkPath).AbsoluteUri } catch { return '' }
+}
+
+function Get-ReminderToastXml([datetime]$LastScan, [string]$Name, [int]$Build, [string]$LinkUri, [bool]$HasShortcut, [string]$CmdPath) {
+    # Contenu d'une notification de rappel. Le lien vers le raccourci du menu Démarrer n'ouvre J.A.R.V.I.S. que sous
+    # Windows 11 (build 22000 ou plus) : sous Windows 10, le texte dit de passer par le menu Démarrer. Raccourci absent
+    # (autre compte que celui qui a installé J.A.R.V.I.S., relecture du 28/11/2026) : chemin du programme. Fonction pure, T1.
+    $who = 'Ton'
+    if ($Name) { $who = $Name + ', ton' }
+    $line1 = '{0} dernier check-up date du {1}.' -f $who, $LastScan.ToString('dd/MM/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $attr = ''
+    if ($Build -ge 22000 -and $LinkUri) {
+        $line2 = 'Clique ici pour lancer J.A.R.V.I.S.'
+        $attr = ' activationType="protocol" launch="' + [Security.SecurityElement]::Escape($LinkUri) + '"'
+    } elseif ($HasShortcut -or -not $CmdPath) {
+        $line2 = 'Lance J.A.R.V.I.S. depuis le menu Démarrer (tape « JARVIS »).'
+    } else {
+        $line2 = 'Lance J.A.R.V.I.S. : clic droit sur ' + $CmdPath + ', Exécuter en tant qu''administrateur.'
+    }
+    $texts = @('Check-up du PC conseillé', $line1, $line2) | ForEach-Object { '<text>' + [Security.SecurityElement]::Escape($_) + '</text>' }
+    return ('<toast{0}><visual><binding template="ToastGeneric">{1}</binding></visual></toast>' -f $attr, ($texts -join ''))
+}
+
+function Test-ReminderScheduled($Read, $Expected) {
+    # Relecture après programmation (règle 7). $Read : objets Id / When (date locale) relus dans Windows ; $Expected :
+    # dates attendues, rappel n° i = Id JARVIS<i>. OK : tous présents à la minute près ; PARTIAL : une partie ;
+    # NONE : aucun. Fonction pure, T1.
+    $exp = @($Expected)
+    $found = 0
+    for ($i = 0; $i -lt $exp.Count; $i++) {
+        $id = 'JARVIS' + ($i + 1)
+        $hit = @(@($Read) | Where-Object { $null -ne $_ -and [string]$_.Id -eq $id -and $_.When -is [datetime] -and
+                                           [math]::Abs(($_.When - $exp[$i]).TotalMinutes) -lt 1 })
+        if ($hit.Count -gt 0) { $found++ }
+    }
+    if ($exp.Count -gt 0 -and $found -eq $exp.Count) { return 'OK' }
+    if ($found -gt 0) { return 'PARTIAL' }
+    return 'NONE'
+}
+
+function Get-ReminderNotice([string]$Setting, [int]$Build) {
+    # Réglage de Windows qui empêche le rappel de s'afficher (NotificationSetting) : rien n'est programmé, et la ligne dit
+    # pourquoi sans demander de rien changer (l'utilisateur a pu couper J.A.R.V.I.S. exprès ; relecture du 28/11/2026).
+    # $null : rien n'empêche, réglage vide (lu vide juste après l'inscription) ou inconnu. Fonction pure, T1.
+    $where = 'Paramètres > Système > Notifications'
+    if ($Build -gt 0 -and $Build -lt 22000) { $where = 'Paramètres > Système > Notifications et actions' }
+    switch ($Setting) {
+        'DisabledForApplication' { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : notifications de J.A.R.V.I.S. coupées dans Windows'; Sub = ('Pour le remettre un jour : {0}, J.A.R.V.I.S.' -f $where) } }
+        'DisabledForUser'        { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : notifications coupées sur ce compte'; Sub = ('Pour les remettre un jour : {0}.' -f $where) } }
+        'DisabledByGroupPolicy'  { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : notifications coupées par une stratégie du PC'; Sub = 'PC d''entreprise ou d''école : réglage de son administrateur.' } }
+        'DisabledByManifest'     { return [pscustomobject]@{ Text = 'Rappel de check-up non programmé : Windows refuse les notifications de J.A.R.V.I.S.'; Sub = '' } }
+    }
+    return $null
+}
+
+function Initialize-ReminderTypes {
+    # Types de Windows pour les notifications (WinRT), chargés à la demande. $false s'ils manquent.
+    try {
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $null = [Windows.UI.Notifications.ScheduledToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+        return $true
+    } catch { return $false }
+}
+
+function New-ReminderIcon([string]$Path) {
+    # Icône des notifications (décision de Thomas du 28/11/2026) : carré sombre et « J » vert, dessinée par JARVIS
+    # (aucun fichier à distribuer). $true si le fichier existe ensuite.
+    # Lancé en administrateur, JARVIS écrit dans le profil, modifiable par tout programme du compte (relecture du
+    # 28/11/2026, comme S8 pour les rapports) : dossier refusé s'il est une jonction ou un lien (contrôlé avant et après
+    # sa création, Test-ReportDirSafe), fichier créé seulement s'il n'existe pas (CreateNew : un lien posé à ce nom fait
+    # échouer l'écriture au lieu d'être suivi).
+    if (Test-Path -LiteralPath $Path) { return $true }
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-ReportDirSafe $dir)) { return $false }
+    $bmp = $null; $g = $null; $font = $null; $brush = $null; $fmt = $null; $ms = $null; $fs = $null
+    try {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+        if (-not (Test-ReportDirSafe $dir)) { return $false }
+        $bmp = New-Object System.Drawing.Bitmap 64, 64
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+        $g.Clear([System.Drawing.Color]::FromArgb(255, 12, 16, 20))
+        $font = New-Object System.Drawing.Font('Consolas', 44, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 0, 230, 118))
+        $fmt = New-Object System.Drawing.StringFormat
+        $fmt.Alignment = [System.Drawing.StringAlignment]::Center
+        $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $g.DrawString('J', $font, $brush, (New-Object System.Drawing.RectangleF(0, 2, 64, 64)), $fmt)
+        $ms = New-Object IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bytes = $ms.ToArray()
+        $fs = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $fs.Write($bytes, 0, $bytes.Length)
+    } catch { $null = $_ } finally {
+        foreach ($o in @($fs, $ms, $fmt, $brush, $font, $g, $bmp)) { if ($o) { $o.Dispose() } }
+    }
+    return (Test-Path -LiteralPath $Path)
+}
+
+function Register-ReminderApp {
+    # Nom et icône des notifications de J.A.R.V.I.S., dans le registre du compte. $true si le nom est relu.
+    try {
+        if (-not (Test-Path -LiteralPath $ReminderKey)) { New-Item -Path $ReminderKey -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -LiteralPath $ReminderKey -Name 'DisplayName' -Value 'J.A.R.V.I.S.' -PropertyType ExpandString -Force -ErrorAction Stop | Out-Null
+        if (New-ReminderIcon $ReminderIcon) {
+            New-ItemProperty -LiteralPath $ReminderKey -Name 'IconUri' -Value $ReminderIcon -PropertyType ExpandString -Force -ErrorAction Stop | Out-Null
+        }
+        return ([string](Get-ItemProperty -LiteralPath $ReminderKey -ErrorAction Stop).DisplayName -eq 'J.A.R.V.I.S.')
+    } catch { return $false }
+}
+
+function Set-JarvisReminders([datetime]$ScanTime, [string]$UserName) {
+    # Fin de chaque scan (rappel activé) : rappels du scan précédent retirés, avec ceux déjà affichés, puis 4 nouveaux
+    # programmés et relus. Notifications coupées dans Windows : rien de programmé (Get-ReminderNotice). Rend State (OK ou
+    # INFO), Text et Sub (détail ou geste).
+    $r = [pscustomobject]@{ State = 'INFO'; Text = ''; Sub = '' }
+    if (-not (Initialize-ReminderTypes)) { $r.Text = 'Rappel de check-up non programmé : notifications de Windows indisponibles'; return $r }
+    if (-not (Register-ReminderApp)) { $r.Text = 'Rappel de check-up non programmé : inscription des notifications impossible'; return $r }
+    $when = @(Get-ReminderSchedule $ScanTime)
+    $build = $null
+    try { $build = ConvertTo-IntOrNull (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).CurrentBuild } catch { $build = $null }
+    if ($null -eq $build) { $build = 0 }
+    $hasLnk = Test-Path -LiteralPath $StartLnk
+    $link = ''
+    if ($hasLnk) { $link = Get-ReminderLinkUri $StartLnk }
+    $cmd = ''
+    $inst = Get-InstalledJarvis
+    if ($inst) { $cmd = [string]$inst.Cmd }
+    $notifier = $null
+    try {
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ReminderAppId)
+        foreach ($s in @($notifier.GetScheduledToastNotifications())) { $notifier.RemoveFromSchedule($s) }
+        try { [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($ReminderAppId) } catch { $null = $_ }
+    } catch {
+        $r.Text = 'Rappel de check-up non programmé : notifications de Windows indisponibles'
+        $r.Sub = Cut (Remove-ControlChars $_.Exception.Message) 90
+        return $r
+    }
+    $setting = ''
+    try { $setting = [string]$notifier.Setting } catch { $setting = '' }
+    $off = Get-ReminderNotice $setting $build
+    if ($off) { $r.Text = $off.Text; $r.Sub = $off.Sub; return $r }
+    # Une panne au milieu peut laisser une partie des rappels : le verdict vient de la relecture, pas de la panne
+    $err = ''
+    try {
+        $xml = Get-ReminderToastXml $ScanTime $UserName $build $link $hasLnk $cmd
+        for ($i = 0; $i -lt $when.Count; $i++) {
+            $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+            $doc.LoadXml($xml)
+            # Date et heure posées à l'horloge : le décalage horaire est celui de la date du rappel (changement d'heure)
+            $st = [Windows.UI.Notifications.ScheduledToastNotification]::new($doc, [DateTimeOffset]::new($when[$i]))
+            $st.Id = 'JARVIS' + ($i + 1)
+            $st.Tag = 'rappel'          # même étiquette : chaque relance remplace la précédente dans le centre de notifications
+            $st.Group = 'jarvis'
+            $notifier.AddToSchedule($st)
+        }
+    } catch { $err = Cut (Remove-ControlChars $_.Exception.Message) 90 }
+    $read = @()
+    try {
+        $read = @(@($notifier.GetScheduledToastNotifications()) | ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; When = $_.DeliveryTime.LocalDateTime } })
+    } catch { $read = @() }
+    $chk = Test-ReminderScheduled $read $when
+    $fr = [Globalization.CultureInfo]::InvariantCulture
+    if ($chk -eq 'OK') {
+        $r.State = 'OK'
+        $r.Text = 'Rappel de check-up programmé : le {0} vers {1}' -f $when[0].ToString('dd/MM/yyyy', $fr), $when[0].ToString("HH 'h' mm", $fr)
+        $r.Sub = 'Sans nouveau check-up d''ici là, relances les {0}, {1} et {2}. Un nouveau scan les décale.' -f $when[1].ToString('dd/MM', $fr), $when[2].ToString('dd/MM', $fr), $when[3].ToString('dd/MM', $fr)
+    } elseif ($chk -eq 'PARTIAL') {
+        $r.Text = 'Rappel de check-up programmé en partie seulement'
+        $r.Sub = 'Relance un scan plus tard pour le reprogrammer.'
+        if ($err) { $r.Sub = 'Windows a refusé la suite (' + $err + ') : relance un scan plus tard.' }
+    } elseif ($err) {
+        $r.Text = 'Rappel de check-up non programmé : Windows a refusé la programmation'
+        $r.Sub = $err
+    } else {
+        $r.Text = 'Rappel de check-up non vérifiable : programmation non relue dans Windows'
+        $r.Sub = 'Relance un scan plus tard pour le reprogrammer.'
+    }
+    return $r
+}
+
+function Remove-JarvisReminders {
+    # Désinstallation : rappels programmés et notifications affichées retirés, puis le nom inscrit dans le registre du
+    # compte et la clé de réglages que Windows crée à la première notification (Notifications\Settings\JARVIS.CheckUp,
+    # relecture du 28/11/2026 : sans cela, un « coupé » survivait à une réinstallation). $true si plus rien n'est
+    # programmé et que les deux clés sont absentes (relu). Clé avec des sous-clés : laissée, sans question (Remove-Item
+    # sans -Recurse la poserait). Les rappels des autres comptes du PC ne sont pas visibles d'ici et restent.
+    $ok = $true
+    $hasKey = Test-Path -LiteralPath $ReminderKey
+    if (Initialize-ReminderTypes) {
+        try {
+            $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ReminderAppId)
+            foreach ($s in @($n.GetScheduledToastNotifications())) { $n.RemoveFromSchedule($s) }
+            if (@($n.GetScheduledToastNotifications()).Count -gt 0) { $ok = $false }
+            try { [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($ReminderAppId) } catch { $null = $_ }
+        } catch { if ($hasKey) { $ok = $false } }
+    } elseif ($hasKey) { $ok = $false }
+    foreach ($k in @($ReminderKey, $ReminderSettingsKey)) {
+        if (-not (Test-Path -LiteralPath $k)) { continue }
+        if (@(Get-ChildItem -LiteralPath $k).Count -eq 0) { Remove-Item -LiteralPath $k -Force }
+        if (Test-Path -LiteralPath $k) { $ok = $false }
+    }
+    return $ok
+}
+
+function Test-SessionUser {
+    # $true si J.A.R.V.I.S. tourne sous le compte de la session ouverte (propriétaire de l'Explorateur de cette session),
+    # $false si c'est un autre compte (relance administrateur avec les identifiants d'un autre compte : les rappels
+    # s'afficheraient pour lui, pas pour la personne devant l'écran ; relecture du 28/11/2026), $null si illisible.
+    try {
+        $sess = (Get-Process -Id $PID -ErrorAction Stop).SessionId
+        $ex = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Where-Object { $_.SessionId -eq $sess })
+        if ($ex.Count -eq 0) { return $null }
+        $o = Invoke-CimMethod -InputObject $ex[0] -MethodName GetOwnerSid -ErrorAction Stop
+        if ($null -eq $o -or $o.ReturnValue -ne 0 -or -not $o.Sid) { return $null }
+        return ([string]$o.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    } catch { return $null }
+}
+
+function Invoke-ReminderStep {
+    # Fin de scan (v3.31) : question posée une fois (réponse dans config.json, Reminder ; une annulation la fait reposer
+    # au scan suivant), puis rappels reprogrammés à chaque scan. Rien pour une copie sans installation. Le résultat va au
+    # rapport par Write-Action : avec le rappel activé, le bloc « ACTIONS LANCÉES APRÈS LE SCAN » existe donc même si
+    # tout l'entretien a été refusé (voulu : la programmation est une action de J.A.R.V.I.S. sur le PC).
+    $cfg = Get-JarvisConfig
+    $saved = $null
+    if ($cfg.ContainsKey('Reminder')) { $saved = $cfg['Reminder'] }
+    $d = Get-ReminderDecision $saved ([bool](Get-InstalledJarvis))
+    if ($d -eq 'NONE' -or $d -eq 'OFF') { return }
+    if ($false -eq (Test-SessionUser)) {
+        Write-Host ''
+        Write-Action 'INFO' 'Rappel de check-up : J.A.R.V.I.S. tourne sous un autre compte que celui de la session'
+        Write-Sub 'Le rappel s''afficherait pour ce compte-là, pas pour toi : rien n''est programmé.'
+        return
+    }
+    if ($d -eq 'ASK') {
+        Write-Host ''
+        Write-Host '   RAPPEL : J.A.R.V.I.S. peut te prévenir par une notification de Windows quand ton dernier check-up date d''un mois.' -ForegroundColor Cyan
+        Write-Host '   Rien ne tourne en arrière-plan : c''est Windows qui affiche le rappel. La désinstallation le retire.' -ForegroundColor DarkGray
+        $yes = Read-YesNo '   >> Activer ce rappel ?' -DefaultYes
+        if ($script:YesNoCancelled) { Write-Host '   >> Question reposée au prochain scan.' -ForegroundColor DarkGray; return }
+        $val = 'off'
+        if ($yes) { $val = 'on' }
+        if (-not (Set-JarvisConfigValue 'Reminder' $val)) { Write-Host '   [!] Réponse non mémorisée : la question sera reposée au prochain scan.' -ForegroundColor Yellow }
+        if (-not $yes) { Write-Host '   >> Pas de rappel.' -ForegroundColor DarkGray; return }
+    }
+    $r = Set-JarvisReminders (Get-Date) $Name
+    Write-Host ''
+    Write-Action $r.State $r.Text
+    if ($r.Sub) { Write-Sub $r.Sub }
+}
+
+# ------------------------------------------------------------------
 # Module winget (facultatif)
 # ------------------------------------------------------------------
 function Test-WingetModule { return [bool](Get-Module -ListAvailable -Name Microsoft.WinGet.Client) }
@@ -2859,6 +3165,7 @@ function Uninstall-Jarvis {
     Write-Host '     - raccourcis JARVIS du menu Démarrer et du Bureau' -ForegroundColor Gray
     Write-Host '     - profil et choix mémorisés (%APPDATA%\JARVIS), rapports (%LOCALAPPDATA%\JARVIS)' -ForegroundColor Gray
     Write-Host '     - sauvegardes des liens morts retirés (%LOCALAPPDATA%\JARVIS\Sauvegardes)' -ForegroundColor Gray
+    Write-Host '     - rappels de check-up programmés (notifications de Windows)' -ForegroundColor Gray
     if (Test-WingetModule) { Write-Host '     (le module winget de Microsoft est conservé : d''autres outils peuvent s''en servir)' -ForegroundColor DarkGray }
     Write-Host '   Pour annuler : appuie sur Entrée ou Échap.' -ForegroundColor DarkGray
     $a = Read-Answer '   >> Pour confirmer, tape DESINSTALLER'
@@ -2870,6 +3177,8 @@ function Uninstall-Jarvis {
         if (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l -Force }
         if (Test-Path -LiteralPath $l) { $left += $l }
     }
+    # v3.31 : rappels retirés avant le dossier du profil (qui contient leur icône)
+    if (-not (Remove-JarvisReminders)) { $left += 'rappels de check-up : Paramètres > Système > Notifications, coupe J.A.R.V.I.S.' }
     foreach ($d in @((Join-Path $env:APPDATA 'JARVIS'), (Join-Path $env:LOCALAPPDATA 'JARVIS'))) {
         # Dossiers du profil, modifiables par n'importe quel programme : suppression qui ne suit aucune jonction
         if (-not $d -or (Split-Path -Leaf $d) -ne 'JARVIS') { continue }
@@ -2888,7 +3197,7 @@ function Uninstall-Jarvis {
     Start-DelayedDelete (Join-Path $JarvisHome 'JARVIS.cmd') $JarvisHome
     Write-Host ''
     if ($left.Count -eq 0) {
-        Write-Host '   [ OK ] Raccourcis, profil, rapports et inscription dans Windows supprimés (vérifié).' -ForegroundColor Green
+        Write-Host '   [ OK ] Raccourcis, profil, rapports, rappels et inscription dans Windows supprimés (vérifié).' -ForegroundColor Green
         Write-Host '          Le fichier du programme s''efface 3 secondes après la fermeture de cette fenêtre.' -ForegroundColor DarkGray
         Type-Line '   >> J.A.R.V.I.S. a été désinstallé. Fin de transmission.' 'Cyan'
     } else {
@@ -7254,7 +7563,8 @@ function Invoke-EndOfScan([string]$RepFile) {
         }
     }
 
-    # 4. Rapport, puis le redémarrage en tout dernier
+    # 4. Rappel de check-up par notification (v3.31), puis rapport, puis le redémarrage en tout dernier
+    Invoke-ReminderStep
     Complete-ActionReport $RepFile $repMark
     if ($RepFile) {
         if (Read-YesNo '   >> Ouvrir le rapport ?') { Start-Process -FilePath (Get-SystemToolPath 'notepad.exe') -ArgumentList ('"{0}"' -f $RepFile) }
@@ -9390,6 +9700,108 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ($txt -match 'double-clic' -and $txt -match 'Importer une tâche' -and $txt -match 'désinstalles') 'consigne de remise absente'
         '8/8 cas'
     }
+
+    # v3.31 (lot 4) : rappel de check-up par notification
+    Test-Case 'Rappel : décision selon la réponse mémorisée' {
+        $rdCases = @(@($null, $true, 'ASK'), @('on', $true, 'ON'), @(' ON ', $true, 'ON'), @('off', $true, 'OFF'),
+                     @('on', $false, 'NONE'), @($null, $false, 'NONE'), @('peut-être', $true, 'ASK'), @(1, $true, 'ASK'))
+        foreach ($c in $rdCases) {
+            $got = Get-ReminderDecision $c[0] $c[1]
+            Assert-True ($got -eq $c[2]) ('« {0} », installé {1} -> {2}, attendu {3}' -f $c[0], $c[1], $got, $c[2])
+        }
+        '{0}/{0} cas' -f $rdCases.Count
+    }
+    Test-Case 'Rappel : dates des 4 rappels' {
+        $f = 'dd/MM/yyyy HH:mm'
+        $ic = [Globalization.CultureInfo]::InvariantCulture
+        $got = @(Get-ReminderSchedule ([datetime]::new(2026, 11, 28, 17, 59, 30)) | ForEach-Object { $_.ToString($f, $ic) }) -join ' ; '
+        Assert-True ($got -eq '28/12/2026 17:59 ; 30/12/2026 17:59 ; 02/01/2027 17:59 ; 07/01/2027 17:59') ('scan de 17 h 59 : ' + $got)
+        $hCases = @(@(1, 25, '10:00'), @(9, 59, '10:00'), @(10, 0, '10:00'), @(19, 59, '19:59'), @(20, 0, '20:00'), @(23, 40, '20:00'))
+        foreach ($c in $hCases) {
+            $first = @(Get-ReminderSchedule ([datetime]::new(2026, 11, 28, $c[0], $c[1], 0)))[0].ToString('HH:mm', $ic)
+            Assert-True ($first -eq $c[2]) ('scan à {0:00}:{1:00} -> {2}, attendu {3}' -f $c[0], $c[1], $first, $c[2])
+        }
+        # Date posée à l'horloge : 14 h 30 reste 14 h 30 même si le changement d'heure (28/03/2027) tombe entre le scan et
+        # le rappel. La conversion en heure de Windows ([DateTimeOffset]::new, décalage de la date du rappel) n'est pas
+        # testée ici : elle dépend du fuseau du PC.
+        $dst = @(Get-ReminderSchedule ([datetime]::new(2027, 3, 1, 14, 30, 0)))[0].ToString($f, $ic)
+        Assert-True ($dst -eq '31/03/2027 14:30') ('changement d''heure : ' + $dst)
+        $feb = @(Get-ReminderSchedule ([datetime]::new(2027, 1, 31, 12, 0, 0)))[0].ToString($f, $ic)
+        Assert-True ($feb -eq '02/03/2027 12:00') ('fin de janvier : ' + $feb)
+        Assert-True (@(Get-ReminderSchedule (Get-Date)).Count -eq 4) 'nombre de rappels différent de 4'
+        '{0}/{0} cas' -f ($hCases.Count + 4)
+    }
+    Test-Case 'Rappel : texte de la notification' {
+        $scan = [datetime]::new(2026, 11, 28, 17, 59, 0)
+        $lnkU = 'file:///C:/Users/Marie/AppData/Roaming/Microsoft/Windows/Start%20Menu/Programs/JARVIS.lnk'
+        $cmdP = 'C:\Program Files\JARVIS\JARVIS.cmd'
+        $x = [xml](Get-ReminderToastXml $scan 'Thomas' 26300 $lnkU $true $cmdP)
+        $tx = @($x.SelectNodes('//text') | ForEach-Object { $_.InnerText })
+        Assert-True ($tx.Count -eq 3) ('{0} lignes au lieu de 3' -f $tx.Count)
+        Assert-True ($tx[1] -eq 'Thomas, ton dernier check-up date du 28/11/2026.') ('ligne 2 : ' + $tx[1])
+        Assert-True ($tx[2] -match '^Clique ici') ('Windows 11, ligne 3 : ' + $tx[2])
+        Assert-True ($x.DocumentElement.GetAttribute('activationType') -eq 'protocol' -and $x.DocumentElement.GetAttribute('launch') -eq $lnkU) 'lien absent sous Windows 11'
+        $x10 = [xml](Get-ReminderToastXml $scan 'Thomas' 19045 $lnkU $true $cmdP)
+        Assert-True ($x10.DocumentElement.GetAttribute('launch') -eq '') 'lien posé sous Windows 10 (il n''y ouvre rien)'
+        Assert-True (@($x10.SelectNodes('//text'))[2].InnerText -match 'menu Démarrer') 'Windows 10 : menu Démarrer non indiqué'
+        # Raccourci présent mais lien refusé (profil accentué) : menu Démarrer
+        $xAcc = [xml](Get-ReminderToastXml $scan '' 26300 '' $true $cmdP)
+        Assert-True ($xAcc.DocumentElement.GetAttribute('launch') -eq '') 'lien posé sans adresse'
+        Assert-True (@($xAcc.SelectNodes('//text'))[1].InnerText -eq 'Ton dernier check-up date du 28/11/2026.') 'texte sans prénom faux'
+        Assert-True (@($xAcc.SelectNodes('//text'))[2].InnerText -match 'menu Démarrer') 'raccourci sans lien : menu Démarrer non indiqué'
+        # Pas de raccourci dans le menu Démarrer de ce compte (autre compte que l'installateur) : chemin du programme
+        $xOther = [xml](Get-ReminderToastXml $scan 'Lea' 26300 '' $false $cmdP)
+        Assert-True (@($xOther.SelectNodes('//text'))[2].InnerText.Contains($cmdP)) 'autre compte : chemin du programme absent'
+        $xNone = [xml](Get-ReminderToastXml $scan 'Lea' 19045 '' $false '')
+        Assert-True (@($xNone.SelectNodes('//text'))[2].InnerText -match 'menu Démarrer') 'ni raccourci ni chemin : menu Démarrer non indiqué'
+        $xEsc = [xml](Get-ReminderToastXml $scan 'A&B <C>' 26300 'file:///C:/x%20y/a&b.lnk' $true $cmdP)
+        Assert-True (@($xEsc.SelectNodes('//text'))[1].InnerText.StartsWith('A&B <C>, ton')) 'prénom mal échappé'
+        Assert-True ($xEsc.DocumentElement.GetAttribute('launch') -eq 'file:///C:/x%20y/a&b.lnk') 'lien mal échappé'
+        '13/13 cas'
+    }
+    Test-Case 'Rappel : lien vers le raccourci' {
+        $lkCases = @(
+            @('C:\Users\tgamb\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\JARVIS.lnk', 'file:///C:/Users/tgamb/AppData/Roaming/Microsoft/Windows/Start%20Menu/Programs/JARVIS.lnk'),
+            @('C:\Users\Hélène\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\JARVIS.lnk', ''),
+            @('C:\Users\Jo%20\JARVIS.lnk', ''),
+            @('C:\Users\Jo#1\JARVIS.lnk', ''),
+            @('\\serveur\partage\JARVIS.lnk', ''),
+            @('JARVIS.lnk', ''),
+            @('', '')
+        )
+        foreach ($c in $lkCases) {
+            $got = Get-ReminderLinkUri $c[0]
+            Assert-True ($got -eq $c[1]) ('« {0} » -> « {1} », attendu « {2} »' -f $c[0], $got, $c[1])
+        }
+        '{0}/{0} cas' -f $lkCases.Count
+    }
+    Test-Case 'Rappel : relecture de la programmation' {
+        $exp = @(Get-ReminderSchedule ([datetime]::new(2026, 11, 28, 17, 59, 0)))
+        $all = @(for ($i = 0; $i -lt 4; $i++) { [pscustomobject]@{ Id = 'JARVIS' + ($i + 1); When = $exp[$i] } })
+        Assert-True ((Test-ReminderScheduled $all $exp) -eq 'OK') 'les 4 relus : pas OK'
+        $extra = @($all) + @([pscustomobject]@{ Id = 'AUTRE'; When = $exp[0] }) + @($null)
+        Assert-True ((Test-ReminderScheduled $extra $exp) -eq 'OK') 'entrée étrangère ou vide : pas OK'
+        Assert-True ((Test-ReminderScheduled @($all[0], $all[1], $all[3]) $exp) -eq 'PARTIAL') '3 sur 4 : pas PARTIAL'
+        $late = @($all | ForEach-Object { [pscustomobject]@{ Id = $_.Id; When = $_.When.AddMinutes(2) } })
+        Assert-True ((Test-ReminderScheduled $late $exp) -eq 'NONE') 'heure décalée de 2 min acceptée'
+        $swap = @($all | ForEach-Object { [pscustomobject]@{ Id = 'X' + $_.Id; When = $_.When } })
+        Assert-True ((Test-ReminderScheduled $swap $exp) -eq 'NONE') 'identifiant faux accepté'
+        Assert-True ((Test-ReminderScheduled @() $exp) -eq 'NONE') 'liste vide : pas NONE'
+        Assert-True ((Test-ReminderScheduled $all @()) -eq 'NONE') 'aucune date attendue : pas NONE'
+        '7/7 cas'
+    }
+    Test-Case 'Rappel : réglage des notifications de Windows' {
+        Assert-True ($null -eq (Get-ReminderNotice 'Enabled' 26300)) 'Enabled empêche le rappel'
+        Assert-True ($null -eq (Get-ReminderNotice '' 26300)) 'réglage vide (juste après l''inscription) empêche le rappel'
+        Assert-True ($null -eq (Get-ReminderNotice 'Inconnu' 26300)) 'réglage inconnu empêche le rappel'
+        $app11 = Get-ReminderNotice 'DisabledForApplication' 26300
+        Assert-True ($app11.Text -match 'non programmé' -and $app11.Sub -match 'Système > Notifications, J\.A\.R\.V\.I\.S\.') ('Windows 11 : ' + $app11.Sub)
+        Assert-True ($app11.Sub -notmatch '\bactive\b') 'demande de réactiver ce que l''utilisateur a coupé'
+        Assert-True ((Get-ReminderNotice 'DisabledForApplication' 19045).Sub -match 'Notifications et actions') 'Windows 10 : chemin faux'
+        Assert-True ((Get-ReminderNotice 'DisabledForUser' 26300).Text -match 'coupées sur ce compte') 'notifications du compte coupées : texte absent'
+        Assert-True ($null -ne (Get-ReminderNotice 'DisabledByGroupPolicy' 26300) -and $null -ne (Get-ReminderNotice 'DisabledByManifest' 26300)) 'stratégie ou refus : rien'
+        '8/8 cas'
+    }
 }
 
 function Test-OtherAvListed {
@@ -9517,6 +9929,24 @@ function Invoke-SelfTest {
         $cv2 = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
         Assert-True ([bool]$cv2.CurrentBuild) 'build illisible'
         'build ' + $cv2.CurrentBuild
+    }
+    Test-Case 'Rappel de check-up : programmation relue' {
+        # v3.31 : lecture seule des rappels programmés (le scan les reprogramme)
+        $cfgR = Get-JarvisConfig
+        $savedR = $null
+        if ($cfgR.ContainsKey('Reminder')) { $savedR = $cfgR['Reminder'] }
+        $decR = Get-ReminderDecision $savedR ([bool](Get-InstalledJarvis))
+        if ($decR -ne 'ON') { return ('SKIP:rappel non activé ({0})' -f $decR) }
+        if (-not (Initialize-ReminderTypes)) { return 'UNREAD:notifications de Windows indisponibles' }
+        $now = [DateTimeOffset]::Now
+        $mine = @()
+        try {
+            $nR = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ReminderAppId)
+            $mine = @(@($nR.GetScheduledToastNotifications()) | Where-Object { [string]$_.Id -like 'JARVIS?' -and $_.DeliveryTime -gt $now })
+        } catch { return ('UNREAD:liste des rappels illisible : ' + (Cut $_.Exception.Message 60)) }
+        if ($mine.Count -eq 0) { return 'UNREAD:aucun rappel à venir (tous passés ?) : un scan les reprogramme' }
+        $firstR = @($mine | Sort-Object { $_.DeliveryTime })[0].DeliveryTime.LocalDateTime
+        ('{0} rappel(s) à venir, premier le {1}' -f $mine.Count, $firstR.ToString('dd/MM/yyyy HH:mm'))
     }
     Test-Case 'Windows Update (COM)' {
         $null = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop

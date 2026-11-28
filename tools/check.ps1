@@ -43,10 +43,14 @@ $RecurseAllowed = @{ 'Uninstall-Jarvis' = 1 }
 # connus de l'ancien dossier C:\Outils\JARVIS (vrais fichiers seulement) ; Install-Jarvis : retour arrière d'une
 # installation ratée ; Invoke-JarvisSelfUpdate : fichier téléchargé ; Uninstall-Jarvis : raccourcis, rapports, marqueur et
 # clé de désinstallation ; Remove-DeadShortcut (v3.30, lot 3) : raccourci mort du menu Démarrer, sous liste blanche
-# (Get-DeadLinkScope), copié dans la sauvegarde avant. Un nouveau Remove-Item doit être ajouté ici, avec sa raison.
+# (Get-DeadLinkScope), copié dans la sauvegarde avant ; Remove-JarvisReminders (v3.31, lot 4) : à la désinstallation, clé
+# du nom des notifications (HKCU\Software\Classes\AppUserModelId\JARVIS.CheckUp) et clé de réglages que Windows crée à
+# la première notification (HKCU\...\Notifications\Settings\JARVIS.CheckUp), noms exacts, sans sous-clé, une seule ligne
+# dans une boucle.
+# Un nouveau Remove-Item doit être ajouté ici, avec sa raison.
 $RemoveAllowed = @{ 'Invoke-ProcessSpinner' = 3; 'Get-ReportDir' = 1; 'Save-Report' = 1; 'Invoke-LegacyCleanup' = 1;
                     'Install-Jarvis' = 4; 'Invoke-JarvisSelfUpdate' = 1; 'Uninstall-Jarvis' = 5; 'Invoke-SelfTest' = 1;
-                    'Remove-DeadShortcut' = 1 }
+                    'Remove-DeadShortcut' = 1; 'Remove-JarvisReminders' = 1 }
 # Suppressions de bas niveau autorisées, par fonction (règle 18) : [IO.File]::Delete, [IO.Directory]::Delete, toute méthode
 # Delete... d'un objet (FileInfo.Delete(), Scripting.FileSystemObject.DeleteFile...) depuis la v3.25, vidage de la corbeille
 # (SHEmptyRecycleBin) et suppression par CIM (Invoke-CimMethod -MethodName Delete).
@@ -64,7 +68,7 @@ $CmdDeleteAllowed = @{ 'Start-DelayedDelete' = 1 }
 # les liens morts se retirent par DeleteValue et DeleteTask, comptés dans $LowDeleteAllowed.
 $RegTaskDeleteAllowed = @{}
 # Nombre minimal de tests T1 attendus (garde-fou contre un lot de tests vidé par erreur).
-$MinT1 = 104
+$MinT1 = 110
 
 $script:Fails = New-Object System.Collections.Generic.List[string]
 function Add-Fail([string]$Message) {
