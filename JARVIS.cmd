@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=500986df18f383bd1e19686086fe78b50cde7173acc807a9b02c78b6d25896db
+rem JARVIS-SHA256=873c64515526f78427634e49a55c941fc05efae60d50b1032eebf0f4373d69d5
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -3521,9 +3521,62 @@ function Uninstall-Jarvis {
 # ------------------------------------------------------------------
 # Mise à jour en ligne (versions publiées sur GitHub)
 # ------------------------------------------------------------------
+function Get-JarvisSignKeys {
+    # Parties publiques (module RSA en base64, exposant 65537) des clés d'auteur qui signent les versions publiées.
+    # v3.33 (check-up du 28/11/2026) : jusque-là, [U] contrôlait le fichier téléchargé avec l'empreinte donnée par
+    # GitHub dans la même réponse ; qui prenait la main sur le compte GitHub pouvait faire installer un faux fichier
+    # à toutes les copies. Avec une clé inscrite ici, [U] exige en plus le fichier JARVIS.cmd.sig de la version :
+    # la signature du fichier par la clé gardée sur le PC de l'auteur (tools\signer.ps1). Une signature acceptée par
+    # l'une des clés suffit (remplacement d'une clé, clé de secours). LISTE VIDE : aucune signature exigée, comme
+    # jusqu'à la v3.32 ; tools\publier.py le signale à chaque publication.
+    return @()
+}
+
+function Test-JarvisSignature([byte[]]$Bytes, [string]$SigText, [string[]]$Keys) {
+    # $true seulement si $SigText (base64) est la signature RSA de $Bytes (PKCS#1 v1.5, SHA-256) par l'une des clés
+    # de $Keys (modules en base64, 2048 bits au moins). Tout le reste (texte illisible, clé illisible, aucune clé,
+    # vérification impossible sur ce PC) : $false. Fonction pure, testée en T1 ; tools\signer.ps1 -Verifier la fait
+    # tourner telle quelle avant chaque publication.
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0 -or -not $SigText) { return $false }
+    $sig = $null
+    try { $sig = [Convert]::FromBase64String(($SigText -replace '\s', '')) } catch { return $false }
+    if ($null -eq $sig -or $sig.Length -lt 256 -or $sig.Length -gt 1024) { return $false }
+    foreach ($k in @($Keys)) {
+        if (-not $k) { continue }
+        $rsa = $null
+        try {
+            $p = New-Object System.Security.Cryptography.RSAParameters
+            $p.Modulus = [Convert]::FromBase64String([string]$k)
+            $p.Exponent = [byte[]](1, 0, 1)
+            if ($p.Modulus.Length -lt 256) { continue }
+            $rsa = New-Object System.Security.Cryptography.RSACng
+            $rsa.ImportParameters($p)
+            if ($rsa.VerifyData($Bytes, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { return $true }
+        }
+        catch { continue }
+        finally { if ($null -ne $rsa) { $rsa.Dispose() } }
+    }
+    return $false
+}
+
+function Get-JarvisSignatureRefusal([byte[]]$Bytes, $Info, [string[]]$Keys) {
+    # Signature d'auteur d'un JARVIS.cmd téléchargé : $null si elle est valable, sinon la raison du refus.
+    if (-not $Info.SigUrl) { return 'signature de l''auteur absente de la version publiée' }
+    $sig = $null
+    try {
+        $task = (Get-JarvisHttpClient).GetByteArrayAsync([string]$Info.SigUrl)
+        if ($task.Wait(30000) -and [string]$task.Status -eq 'RanToCompletion') { $sig = $task.Result }
+    } catch { $sig = $null }
+    if ($null -eq $sig) { return 'signature de l''auteur impossible à télécharger' }
+    if ($sig.Length -eq 0 -or $sig.Length -gt 4096) { return 'signature de l''auteur illisible' }
+    if (-not (Test-JarvisSignature $Bytes ([Text.Encoding]::ASCII.GetString($sig)) $Keys)) { return 'signature de l''auteur non reconnue' }
+    return $null
+}
+
 function Get-JarvisReleaseInfo([string]$Json, [string]$Repo) {
-    # Lecture de la réponse de l'API GitHub (releases/latest) : version, adresse et empreinte de JARVIS.cmd
-    $r = [pscustomobject]@{ Ok = $false; Version = $null; Url = $null; Sha256 = $null; Size = [int64]0; Notes = ''; Reason = '' }
+    # Lecture de la réponse de l'API GitHub (releases/latest) : version, adresse et empreinte de JARVIS.cmd, adresse
+    # de sa signature d'auteur si elle est publiée (JARVIS.cmd.sig, v3.33)
+    $r = [pscustomobject]@{ Ok = $false; Version = $null; Url = $null; Sha256 = $null; Size = [int64]0; Notes = ''; Reason = ''; SigUrl = $null }
     $o = $null
     try { $o = $Json | ConvertFrom-Json -ErrorAction Stop } catch {}
     if ($null -eq $o -or $o -is [string]) { $r.Reason = 'réponse de GitHub illisible'; return $r }
@@ -3546,6 +3599,11 @@ function Get-JarvisReleaseInfo([string]$Json, [string]$Repo) {
     if ($d -notmatch '^sha256:([0-9a-fA-F]{64})$') { $r.Reason = 'empreinte publiée illisible'; return $r }
     $r.Sha256 = $Matches[1].ToLowerInvariant()
     $r.Size = [int64]$asset.size
+    $sigAsset = @($o.assets) | Where-Object { $_ -and [string]$_.name -eq 'JARVIS.cmd.sig' } | Select-Object -First 1
+    if ($sigAsset) {
+        $su = [string]$sigAsset.browser_download_url
+        if ($su.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and $su -notmatch '\s|\.\.' -and [int64]$sigAsset.size -le 4096) { $r.SigUrl = $su }
+    }
     $r.Notes = [string]$o.body
     $r.Url = $url
     $r.Ok = $true
@@ -3713,8 +3771,19 @@ function Invoke-JarvisSelfUpdate($Info) {
         Write-Host ('       Rien n''a été modifié. Si cela se reproduit, préviens la personne qui t''a donné JARVIS.') -ForegroundColor Yellow
         return
     }
+    # v3.33 : signature de l'auteur, exigée dès qu'une clé est inscrite dans cette version
+    $keys = @(Get-JarvisSignKeys)
+    if ($keys.Count -gt 0) {
+        $why = Get-JarvisSignatureRefusal $bytes $Info $keys
+        if ($why) {
+            Write-Host ('   [!] Mise à jour refusée : ' + $why + '.') -ForegroundColor Red
+            Write-Host ('       Rien n''a été modifié. Si cela se reproduit, préviens la personne qui t''a donné JARVIS.') -ForegroundColor Yellow
+            return
+        }
+    }
     $hash = Get-Sha256Hex $bytes
-    Write-Host '   [ OK ] Fichier contrôlé : empreinte publiée sur GitHub et empreinte interne conformes.' -ForegroundColor Green
+    if ($keys.Count -gt 0) { Write-Host '   [ OK ] Fichier contrôlé : signature de l''auteur, empreinte publiée sur GitHub et empreinte interne conformes.' -ForegroundColor Green }
+    else { Write-Host '   [ OK ] Fichier contrôlé : empreinte publiée sur GitHub et empreinte interne conformes.' -ForegroundColor Green }
 
     # Fichier posé dans le dossier d'installation (modifiable par les seuls administrateurs), revérifié, puis installé
     $stage = Join-Path $JarvisHome '.jarvis-update.cmd'
@@ -9169,7 +9238,63 @@ function Invoke-SelfTestAnalyzers {
         Assert-True (-not (Get-JarvisReleaseInfo (& $mk 'v9.1' 'JARVIS.cmd' 'https://exemple.com/JARVIS.cmd' $dg) $JarvisRepo).Ok) 'adresse étrangère acceptée'
         Assert-True (-not (Get-JarvisReleaseInfo (& $mk 'v9.1' 'JARVIS.cmd' $base 'md5:1234') $JarvisRepo).Ok) 'empreinte illisible acceptée'
         Assert-True (-not (Get-JarvisReleaseInfo 'pas du JSON' $JarvisRepo).Ok) 'réponse illisible acceptée'
-        '8/8 cas'
+        # v3.33 : adresse de la signature d'auteur
+        Assert-True ($null -eq $ok.SigUrl) 'signature absente : adresse inventée'
+        $mk2 = {
+            param($SigUrl, $SigSize)
+            $a = @{ name = 'JARVIS.cmd'; browser_download_url = $base; size = 1234; digest = $dg }
+            $s = @{ name = 'JARVIS.cmd.sig'; browser_download_url = $SigUrl; size = $SigSize }
+            (@{ tag_name = 'v9.1'; draft = $false; prerelease = $false; body = 'notes'; assets = @($a, $s) } | ConvertTo-Json -Depth 4)
+        }
+        $sg = Get-JarvisReleaseInfo (& $mk2 ($base + '.sig') 514) $JarvisRepo
+        Assert-True ($sg.Ok -and $sg.SigUrl -eq ($base + '.sig')) 'adresse de la signature non lue'
+        $sgBad = Get-JarvisReleaseInfo (& $mk2 'https://exemple.com/JARVIS.cmd.sig' 514) $JarvisRepo
+        Assert-True ($sgBad.Ok -and $null -eq $sgBad.SigUrl) 'signature à une adresse étrangère acceptée'
+        $sgBig = Get-JarvisReleaseInfo (& $mk2 ($base + '.sig') 500000) $JarvisRepo
+        Assert-True ($sgBig.Ok -and $null -eq $sgBig.SigUrl) 'signature anormalement grosse acceptée'
+        '12/12 cas'
+    }
+    Test-Case 'Mise à jour : signature de l''auteur' {
+        # Deux clés fabriquées pour le test, en mémoire seulement (rien n'est écrit sur le PC)
+        $sha = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $pad = [Security.Cryptography.RSASignaturePadding]::Pkcs1
+        $rsa = New-Object System.Security.Cryptography.RSACng 2048
+        $other = New-Object System.Security.Cryptography.RSACng 2048
+        try {
+            $key = [Convert]::ToBase64String($rsa.ExportParameters($false).Modulus)
+            $key2 = [Convert]::ToBase64String($other.ExportParameters($false).Modulus)
+            $msg = [Text.Encoding]::UTF8.GetBytes('<# : JARVIS.cmd de test, signé pour T1 #' + '>')
+            $sig = [Convert]::ToBase64String($rsa.SignData($msg, $sha, $pad))
+            Assert-True (Test-JarvisSignature $msg $sig @($key)) 'signature valable refusée'
+            Assert-True (Test-JarvisSignature $msg ($sig + "`r`n") @($key)) 'signature suivie d''un saut de ligne (CRLF) refusée'
+            Assert-True (Test-JarvisSignature $msg $sig @($key2, $key)) 'seconde clé de la liste non essayée'
+            Assert-True (Test-JarvisSignature $msg $sig @('pas du base64 !', $key)) 'clé illisible dans la liste : les suivantes non essayées'
+            $msg2 = [byte[]]$msg.Clone()
+            $msg2[5] = [byte]($msg2[5] -bxor 1)
+            Assert-True (-not (Test-JarvisSignature $msg2 $sig @($key))) 'fichier modifié accepté'
+            $raw = [Convert]::FromBase64String($sig)
+            $raw[10] = [byte]($raw[10] -bxor 1)
+            Assert-True (-not (Test-JarvisSignature $msg ([Convert]::ToBase64String($raw)) @($key))) 'signature modifiée acceptée'
+            Assert-True (-not (Test-JarvisSignature $msg $sig @($key2))) 'signature d''une autre clé acceptée'
+            Assert-True (-not (Test-JarvisSignature $msg $sig @())) 'aucune clé : signature acceptée'
+            Assert-True (-not (Test-JarvisSignature $msg '' @($key))) 'signature vide acceptée'
+            Assert-True (-not (Test-JarvisSignature $msg 'pas du base64 !' @($key))) 'signature illisible acceptée'
+            Assert-True (-not (Test-JarvisSignature $msg 'QUJD' @($key))) 'signature trop courte acceptée'
+            Assert-True (-not (Test-JarvisSignature (New-Object byte[] 0) $sig @($key))) 'fichier vide accepté'
+            # Clé de 1024 bits : refusée même si sa signature est juste
+            $weak = New-Object System.Security.Cryptography.RSACng 1024
+            try {
+                $wk = [Convert]::ToBase64String($weak.ExportParameters($false).Modulus)
+                Assert-True (-not (Test-JarvisSignature $msg ([Convert]::ToBase64String($weak.SignData($msg, $sha, $pad))) @($wk))) 'clé de 1024 bits acceptée'
+            } finally { $weak.Dispose() }
+        } finally { $rsa.Dispose(); $other.Dispose() }
+        # Les clés inscrites dans cette version, s'il y en a : lisibles et assez longues
+        foreach ($k in @(Get-JarvisSignKeys)) {
+            $m = $null
+            try { $m = [Convert]::FromBase64String([string]$k) } catch { $m = $null }
+            Assert-True ($null -ne $m -and $m.Length -ge 256) 'clé inscrite illisible ou de moins de 2048 bits'
+        }
+        ('13 cas, {0} clé(s) inscrite(s)' -f @(Get-JarvisSignKeys).Count)
     }
     Test-Case 'Mise à jour : contrôle du fichier téléchargé' {
         # Faux JARVIS.cmd fabriqué comme build.py : en-tête avec empreinte du code qui suit la ligne de fermeture

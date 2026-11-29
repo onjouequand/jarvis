@@ -12,6 +12,11 @@ Contrôles avant publication : commit = origin/main ; contrôles GitHub réussis
 l'en-tête), à la version demandée, plus récent que la dernière version publiée ; étiquette et version encore libres ;
 notes en lignes de 85 caractères au plus. Après : fichier téléchargé = fichier envoyé, gh release verify et verify-asset.
 Une version publiée est immuable : une erreur se corrige par une nouvelle version.
+
+Signature d'auteur (v3.33) : si le JARVIS.cmd du commit porte une clé (Get-JarvisSignKeys), il est signé par
+tools/signer.ps1 avec la clé du PC de l'auteur, et JARVIS.cmd.sig est publié avec lui. Avant l'envoi, la signature
+est essayée par le vrai code du commit et par celui de la dernière version publiée (les copies installées, qui
+refuseraient une mise à jour mal signée). L'essai sans --publier signe aussi : une clé absente se voit avant.
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 
@@ -79,6 +84,25 @@ def git(*args, **kw):
 
 def gh(*args, **kw):
     return run([gh_path()] + list(args), **kw)
+
+
+def has_keys(data):
+    """Ce JARVIS.cmd exige-t-il une signature d'auteur (clé inscrite dans Get-JarvisSignKeys) ?"""
+    m = re.search(rb'(?ms)^function Get-JarvisSignKeys \{.*?^\}', data)
+    return bool(m and re.search(rb"'[A-Za-z0-9+/=]{300,}'", m.group(0)))
+
+
+def signer(*args):
+    """Lance tools/signer.ps1 : (code de sortie, texte affiché)."""
+    ps = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    r = subprocess.run([ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(ROOT, 'tools', 'signer.ps1')]
+                       + list(args), cwd=ROOT, capture_output=True)
+    return r.returncode, (r.stdout + r.stderr).decode('utf-8', 'replace').strip()[:400]
+
+
+def has_asset(tag, name):
+    data = json.loads(gh('release', 'view', tag, '-R', REPO, '--json', 'assets'))
+    return any(a.get('name') == name for a in data.get('assets', []))
 
 
 def file_facts(data):
@@ -160,6 +184,17 @@ def verify_release(tag):
     if err:
         stop(err)
     ok('gh release verify et verify-asset : version immuable, fichier attesté par GitHub')
+    if has_asset(tag, 'JARVIS.cmd.sig'):
+        gh('release', 'download', tag, '-R', REPO, '-p', 'JARVIS.cmd.sig', '-D', tmp)
+        code, out = signer('-Verifier', '-Fichier', os.path.join(tmp, 'JARVIS.cmd'), '-Signature',
+                           os.path.join(tmp, 'JARVIS.cmd.sig'), '-Source', os.path.join(tmp, 'JARVIS.cmd'))
+        if code != 0:
+            stop('signature d\'auteur publiée refusée par le code de cette version : ' + out)
+        ok('signature d\'auteur publiée (JARVIS.cmd.sig) acceptée par le code de cette version')
+    elif has_keys(pub):
+        stop('cette version porte une clé de signature, mais JARVIS.cmd.sig n\'est pas publié')
+    else:
+        print('[INFO] version sans signature d\'auteur (elles existent depuis la v3.33, clé inscrite)')
     print('VERSION PUBLIÉE CONFORME.')
 
 
@@ -209,8 +244,34 @@ def publish(tag, notes, really):
     tmp = tempfile.mkdtemp(prefix='jarvis-publier-')
     asset = os.path.join(tmp, 'JARVIS.cmd')
     open(asset, 'wb').write(blob)
-    cmd = ['release', 'create', tag, asset, '-R', REPO, '--target', sha, '--title', 'J.A.R.V.I.S. ' + tag,
-           '--notes-file', notes]
+    # Signature d'auteur (v3.33). Les copies installées de la dernière version publiée contrôlent la suivante :
+    # si elles portent une clé, la signature doit être acceptée par LEUR code, sinon elles refuseraient [U].
+    prev_dir = tempfile.mkdtemp(prefix='jarvis-precedente-')
+    gh('release', 'download', latest, '-R', REPO, '-p', 'JARVIS.cmd', '-D', prev_dir)
+    prev_file = os.path.join(prev_dir, 'JARVIS.cmd')
+    prev_keys = has_keys(open(prev_file, 'rb').read())
+    sig = None
+    if has_keys(blob):
+        sig = asset + '.sig'
+        code, out = signer('-Signer', '-Fichier', asset, '-Sortie', sig)
+        if code != 0 or not os.path.isfile(sig):
+            stop('signature impossible : ' + out)
+        code, out = signer('-Verifier', '-Fichier', asset, '-Signature', sig, '-Source', asset)
+        if code != 0:
+            stop('signature refusée par le code de ce commit (clé du PC différente de la clé inscrite ?) : ' + out)
+        ok('JARVIS.cmd signé, signature acceptée par le code de ce commit')
+        if prev_keys:
+            code, out = signer('-Verifier', '-Fichier', asset, '-Signature', sig, '-Source', prev_file)
+            if code != 0:
+                stop('les copies installées (%s) refuseraient cette mise à jour : %s' % (latest, out))
+            ok('signature acceptée par le code de la %s (copies installées)' % latest)
+    elif prev_keys:
+        stop('la %s exige une signature d\'auteur et ce commit ne porte aucune clé : [U] serait refusée partout' % latest)
+    else:
+        print('[INFO] aucune clé de signature dans ce commit : [U] fera confiance à GitHub seul, comme avant la v3.33')
+    assets = [asset] + ([sig] if sig else [])
+    cmd = ['release', 'create', tag] + assets + ['-R', REPO, '--target', sha, '--title', 'J.A.R.V.I.S. ' + tag,
+                                                 '--notes-file', notes]
     if not really:
         print('ESSAI RÉUSSI : rien n\'est publié. Avec --publier, la commande serait :')
         print('  gh ' + ' '.join('"%s"' % a if ' ' in a else a for a in cmd))
@@ -229,6 +290,13 @@ def publish(tag, notes, really):
     if open(os.path.join(back, 'JARVIS.cmd'), 'rb').read() != blob:
         stop_published(tag, 'fichier relu sur GitHub différent du fichier envoyé : à corriger par une nouvelle version')
     ok('fichier relu sur GitHub = fichier du commit')
+    if sig:
+        err = try_run([gh_path(), 'release', 'download', tag, '-R', REPO, '-p', 'JARVIS.cmd.sig', '-D', back], tries=3)
+        if err:
+            stop_published(tag, 'relecture de la signature sur GitHub impossible : ' + err)
+        if open(os.path.join(back, 'JARVIS.cmd.sig'), 'rb').read() != open(sig, 'rb').read():
+            stop_published(tag, 'signature relue sur GitHub différente de la signature envoyée')
+        ok('signature relue sur GitHub = signature envoyée')
     err = try_run([gh_path(), 'release', 'verify', tag, '-R', REPO], tries=4) or \
         try_run([gh_path(), 'release', 'verify-asset', tag, asset, '-R', REPO], tries=4)
     if err:
