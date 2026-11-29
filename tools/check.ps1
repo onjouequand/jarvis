@@ -173,6 +173,22 @@ $badRead = @($readHost | Where-Object { (Get-OuterFunction $_) -ne 'Read-Answer'
 if ($badRead.Count -eq 0) { Add-Pass 'Read-Host seulement dans Read-Answer' }
 else { foreach ($c in $badRead) { Add-Fail ("ligne {0} : Read-Host hors de Read-Answer" -f $c.Extent.StartLineNumber) } }
 
+# Toute compilation passe par Add-NativeType (v3.33) : en administrateur, elle ne doit pas écrire le code compilé dans
+# le dossier temporaire du compte, modifiable par tout programme du compte. Add-Type -AssemblyName charge une
+# bibliothèque de Windows et ne compile rien : seul cet usage reste permis ailleurs (options passées par @variable :
+# comptées comme une compilation).
+$addType = @($commands | Where-Object { [string]$_.GetCommandName() -match '(^|\\)Add-Type$' })
+$compiles = @($addType | Where-Object {
+    $byName = @($_.CommandElements | Where-Object {
+        $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and
+        'AssemblyName'.StartsWith($_.ParameterName, [StringComparison]::OrdinalIgnoreCase)
+    })
+    $byName.Count -eq 0
+})
+$badCompile = @($compiles | Where-Object { (Get-OuterFunction $_) -ne 'Add-NativeType' })
+if ($badCompile.Count -eq 0) { Add-Pass ('compilations (Add-Type) seulement dans Add-NativeType : ' + $compiles.Count) }
+else { foreach ($c in $badCompile) { Add-Fail ("ligne {0} : Add-Type qui compile hors de Add-NativeType ({1})" -f $c.Extent.StartLineNumber, (Get-OuterFunction $c)) } }
+
 # Toute question oui/non passe par Read-YesNo (règle 16) : la marque de réponse par défaut n'existe que là,
 # et aucune réponse n'est jugée sur sa première lettre
 $yesNoMarks = @($ast.FindAll({

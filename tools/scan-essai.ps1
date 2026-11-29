@@ -55,6 +55,12 @@ if ($Mode -eq 'cmd') {
     $stdin = "2`r`n"
     $reportDirs = @((Join-Path $env:LOCALAPPDATA 'JARVIS\Rapports'), (Join-Path $env:TEMP 'JARVIS'))
 } else {
+    # v3.33 : en administrateur, J.A.R.V.I.S. prend les dossiers du compte dans la liste des profils de Windows, plus
+    # dans LOCALAPPDATA et APPDATA (Get-AccountDir) : l'essai écrirait rapports et préférences dans le vrai profil.
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Write-Host 'Mode source : à lancer depuis une console sans droits administrateur (en administrateur, les dossiers d''essai ne sont pas pris).' -ForegroundColor Red
+        exit 1
+    }
     # Copie avec un autre verrou : une fenêtre J.A.R.V.I.S. ouverte sur ce PC ne bloque pas l'essai, et inversement
     if (-not $Source) { $Source = Join-Path $Root 'src\jarvis-checkup.ps1' }
     $src = [IO.File]::ReadAllText($Source)

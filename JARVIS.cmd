@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=873c64515526f78427634e49a55c941fc05efae60d50b1032eebf0f4373d69d5
+rem JARVIS-SHA256=1d3b7a8efa60f5621ef1aa47c1a2b146d526de266873ec98bd234ab8f54cc41a
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -3526,9 +3526,12 @@ function Get-JarvisSignKeys {
     # v3.33 (check-up du 28/11/2026) : jusque-là, [U] contrôlait le fichier téléchargé avec l'empreinte donnée par
     # GitHub dans la même réponse ; qui prenait la main sur le compte GitHub pouvait faire installer un faux fichier
     # à toutes les copies. Avec une clé inscrite ici, [U] exige en plus le fichier JARVIS.cmd.sig de la version :
-    # la signature du fichier par la clé gardée sur le PC de l'auteur (tools\signer.ps1). Une signature acceptée par
-    # l'une des clés suffit (remplacement d'une clé, clé de secours). LISTE VIDE : aucune signature exigée, comme
-    # jusqu'à la v3.32 ; tools\publier.py le signale à chaque publication.
+    # la signature du fichier par la clé gardée sur le PC de l'auteur (tools\signer.ps1, qui ne signe qu'avec le
+    # certificat « J.A.R.V.I.S. Publication » du compte). Une signature acceptée par l'une des clés suffit. Changer
+    # de clé se fait en deux versions : une version signée par l'ancienne clé et qui porte les deux, puis les
+    # suivantes signées par la nouvelle (tools\publier.py refuse une signature que la version publiée rejetterait).
+    # LISTE VIDE : aucune signature exigée, comme jusqu'à la v3.32 ; tools\publier.py le signale à chaque publication.
+    # Une clé par chaîne entre apostrophes, d'un seul tenant.
     return @()
 }
 
@@ -5834,13 +5837,15 @@ function Select-BackupBase([bool]$Elevated, [bool]$Installed, [string]$InstallDi
 
 function Get-BackupBase {
     # Dossier de base des sauvegardes pour ce lancement (Select-BackupBase). Variables du programme absentes (banc
-    # d'essai qui ne charge que les fonctions) : dossier du compte.
+    # d'essai qui ne charge que les fonctions) : dossier du compte. Get-Variable SANS -Scope : lancé par JARVIS.cmd
+    # (ScriptBlock), les variables posées en tête du programme ne sont pas dans la portée « Script » (mesuré le
+    # 29/11/2026 : -Scope Script ne les trouve pas, la recherche ordinaire oui ; par -File, les deux les trouvent).
     $elev = $false
     try { $elev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { $elev = $false }
     $inst = $false
     $dir = ''
-    $vi = Get-Variable -Name JarvisInstalled -Scope Script -ErrorAction SilentlyContinue
-    $vh = Get-Variable -Name JarvisHome -Scope Script -ErrorAction SilentlyContinue
+    $vi = Get-Variable -Name JarvisInstalled -ErrorAction SilentlyContinue
+    $vh = Get-Variable -Name JarvisHome -ErrorAction SilentlyContinue
     if ($null -ne $vi -and $null -ne $vh) { $inst = [bool]$vi.Value; $dir = [string]$vh.Value }
     return (Select-BackupBase $elev $inst $dir ([string](Get-ProgramFilesDir)) (Get-AccountDir 'Local'))
 }
@@ -8801,8 +8806,10 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ((Get-CompileTempDir $true '') -eq '') 'dossier Windows inconnu'
         # La compilation elle-même, par le vrai chemin (dossier du compte ou <Windows>\Temp selon les droits)
         Assert-True (Initialize-NativeFocus) 'fonctions de Windows non chargées'
-        Assert-True ($null -ne (Get-DriveBusType ([Environment]::GetFolderPath('Windows').Substring(0, 1)))) 'bus du disque de Windows illisible'
-        '4 cas, compilation réussie'
+        # Le bus du disque de Windows est seulement noté : il est illisible sur un volume réparti sur plusieurs disques
+        $bus = Get-DriveBusType ([Environment]::GetFolderPath('Windows').Substring(0, 1))
+        if ($null -eq $bus) { $bus = 'illisible' }
+        ('4 cas, compilation réussie, bus du disque de Windows : ' + $bus)
     }
     Test-Case 'Dossiers du compte : profil inscrit par Windows, choix selon les droits' {
         Assert-True ((Resolve-ProfileImagePath 'C:\Users\Marie' 'C:\Windows') -eq 'C:\Users\Marie') 'chemin simple'
@@ -8823,7 +8830,7 @@ function Invoke-SelfTestAnalyzers {
         $root = Get-ProfileRoot
         Assert-True ($root -ne '' -and [IO.Directory]::Exists($root)) ('profil inscrit illisible ou absent : « ' + $root + ' »')
         Assert-True ((Get-AccountDir 'Local') -ne '' -and (Get-AccountDir 'Roaming') -ne '') 'dossier du compte vide'
-        '13 cas, profil lu'
+        '15 cas, profil lu'
     }
     Test-Case 'Liens morts : emplacement des sauvegardes' {
         $pf = 'C:\Program Files'

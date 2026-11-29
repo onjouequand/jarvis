@@ -14,6 +14,8 @@ JARVIS.cmd.sig : la signature du fichier par une clé qui n'existe que sur le PC
   -Verifier -Fichier f -Signature f.sig -Source s
                                           la signature est-elle acceptée par le code de s (source .ps1 ou JARVIS.cmd) ?
                                           Fait tourner la vraie fonction Test-JarvisSignature et les clés de ce fichier.
+  -CompterCles -Source s                  nombre de clés que le code de s exige (0 : aucune signature demandée, ou
+                                          version d'avant la v3.33). C'est le vrai Get-JarvisSignKeys de s qui répond.
   -Sauvegarder -Sortie cle.pfx            copie de secours de la clé, protégée par un mot de passe demandé à l'écran
 
 La clé perdue (PC en panne, sans copie de secours) : les copies installées refuseraient toute mise à jour [U] ; il
@@ -21,7 +23,7 @@ faudrait leur faire retélécharger une version qui porte une nouvelle clé. D'o
 RSA 3072 bits, signature PKCS#1 v1.5 sur SHA-256, écrite en base64 sur une ligne.
 #>
 param(
-    [switch]$Creer, [switch]$ClePublique, [switch]$Signer, [switch]$Verifier, [switch]$Sauvegarder,
+    [switch]$Creer, [switch]$ClePublique, [switch]$Signer, [switch]$Verifier, [switch]$Sauvegarder, [switch]$CompterCles,
     [string]$Fichier = '', [string]$Signature = '', [string]$Sortie = '', [string]$Source = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -35,6 +37,14 @@ function Get-SignCert {
     if ($c.Count -eq 0) { Stop-Script ('clé de publication absente de ce compte Windows (certificat « ' + $Subject + ' ») : tools\signer.ps1 -Creer, ou restaurer la copie de secours') }
     if ($c.Count -gt 1) { Stop-Script ('plusieurs certificats « ' + $Subject + ' » : n''en garder qu''un (certmgr.msc, Personnel > Certificats)') }
     return $c[0]
+}
+
+function Get-SourceFunctions([string]$Path, [string[]]$Names) {
+    # Fonctions de ce fichier (source .ps1 ou JARVIS.cmd), lues sans rien lancer. Texte lu en UTF-8 : JARVIS.cmd n'a
+    # pas de marque d'encodage, l'analyseur le lirait sinon dans l'encodage du PC.
+    $text = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path, [Text.Encoding]::UTF8)
+    $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+    return @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $Names -contains $n.Name }, $true))
 }
 
 function Get-PublicText($Cert) {
@@ -74,15 +84,23 @@ if ($Signer) {
 
 if ($Verifier) {
     foreach ($f in @($Fichier, $Signature, $Source)) { if (-not $f -or -not (Test-Path -LiteralPath $f)) { Stop-Script ('fichier introuvable : ' + $f) } }
-    # Le vrai code de la version donnée : fonctions Test-JarvisSignature et Get-JarvisSignKeys, lues sans rien lancer
-    $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Source).Path, [ref]$null, [ref]$null)
-    $want = @('Test-JarvisSignature', 'Get-JarvisSignKeys')
-    $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
+    # Le vrai code de la version donnée : fonctions Test-JarvisSignature et Get-JarvisSignKeys
+    $defs = @(Get-SourceFunctions $Source @('Test-JarvisSignature', 'Get-JarvisSignKeys'))
     if ($defs.Count -ne 2) { Write-Host '[INFO] ce fichier ne contrôle pas la signature (version d''avant la v3.33)'; exit 2 }
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
     $ok = Test-JarvisSignature ([IO.File]::ReadAllBytes($Fichier)) ([IO.File]::ReadAllText($Signature)) @(Get-JarvisSignKeys)
     if (-not $ok) { Stop-Script 'signature refusée par le code de ce fichier' }
     Write-Host '[ OK ] signature acceptée par le code de ce fichier'
+    exit 0
+}
+
+if ($CompterCles) {
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source)) { Stop-Script ('fichier introuvable : ' + $Source) }
+    $defs = @(Get-SourceFunctions $Source @('Get-JarvisSignKeys'))
+    if ($defs.Count -gt 1) { Stop-Script 'plusieurs fonctions Get-JarvisSignKeys dans ce fichier' }
+    if ($defs.Count -eq 0) { Write-Output 'CLES=0'; exit 0 }
+    . ([scriptblock]::Create($defs[0].Extent.Text))
+    Write-Output ('CLES=' + @(Get-JarvisSignKeys).Count)
     exit 0
 }
 
@@ -102,5 +120,5 @@ if ($Sauvegarder) {
     exit 0
 }
 
-Write-Host 'Options : -Creer, -ClePublique, -Signer -Fichier f -Sortie f.sig, -Verifier -Fichier f -Signature f.sig -Source s, -Sauvegarder -Sortie cle.pfx'
+Write-Host 'Options : -Creer, -ClePublique, -Signer -Fichier f -Sortie f.sig, -Verifier -Fichier f -Signature f.sig -Source s, -CompterCles -Source s, -Sauvegarder -Sortie cle.pfx'
 exit 1

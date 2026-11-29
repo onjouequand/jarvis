@@ -86,18 +86,21 @@ def gh(*args, **kw):
     return run([gh_path()] + list(args), **kw)
 
 
-def has_keys(data):
-    """Ce JARVIS.cmd exige-t-il une signature d'auteur (clé inscrite dans Get-JarvisSignKeys) ?"""
-    m = re.search(rb'(?ms)^function Get-JarvisSignKeys \{.*?^\}', data)
-    return bool(m and re.search(rb"'[A-Za-z0-9+/=]{300,}'", m.group(0)))
-
-
 def signer(*args):
     """Lance tools/signer.ps1 : (code de sortie, texte affiché)."""
     ps = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     r = subprocess.run([ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(ROOT, 'tools', 'signer.ps1')]
                        + list(args), cwd=ROOT, capture_output=True)
     return r.returncode, (r.stdout + r.stderr).decode('utf-8', 'replace').strip()[:400]
+
+
+def has_keys(path):
+    """Ce JARVIS.cmd exige-t-il une signature d'auteur ? Réponse du vrai Get-JarvisSignKeys du fichier, comme [U]."""
+    code, out = signer('-CompterCles', '-Source', path)
+    m = re.search(r'CLES=(\d+)\s*$', out)
+    if code != 0 or not m:
+        stop('lecture des clés de signature impossible (%s) : %s' % (os.path.basename(path), out))
+    return int(m.group(1)) > 0
 
 
 def has_asset(tag, name):
@@ -191,7 +194,7 @@ def verify_release(tag):
         if code != 0:
             stop('signature d\'auteur publiée refusée par le code de cette version : ' + out)
         ok('signature d\'auteur publiée (JARVIS.cmd.sig) acceptée par le code de cette version')
-    elif has_keys(pub):
+    elif has_keys(os.path.join(tmp, 'JARVIS.cmd')):
         stop('cette version porte une clé de signature, mais JARVIS.cmd.sig n\'est pas publié')
     else:
         print('[INFO] version sans signature d\'auteur (elles existent depuis la v3.33, clé inscrite)')
@@ -249,9 +252,9 @@ def publish(tag, notes, really):
     prev_dir = tempfile.mkdtemp(prefix='jarvis-precedente-')
     gh('release', 'download', latest, '-R', REPO, '-p', 'JARVIS.cmd', '-D', prev_dir)
     prev_file = os.path.join(prev_dir, 'JARVIS.cmd')
-    prev_keys = has_keys(open(prev_file, 'rb').read())
+    prev_keys = has_keys(prev_file)
     sig = None
-    if has_keys(blob):
+    if has_keys(asset):
         sig = asset + '.sig'
         code, out = signer('-Signer', '-Fichier', asset, '-Sortie', sig)
         if code != 0 or not os.path.isfile(sig):
