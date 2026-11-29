@@ -1,6 +1,6 @@
 <# : JARVIS.cmd. Ne pas modifier ce texte
 @echo off
-rem JARVIS-SHA256=1d3b7a8efa60f5621ef1aa47c1a2b146d526de266873ec98bd234ab8f54cc41a
+rem JARVIS-SHA256=1801adeff4093b27275125624c10b859dc865365351283593f3fcb791a2f0935
 setlocal
 "%SystemRoot%\System32\chcp.com" 65001 >nul
 set "JARVIS_SELF=%~f0"
@@ -3532,7 +3532,9 @@ function Get-JarvisSignKeys {
     # suivantes signées par la nouvelle (tools\publier.py refuse une signature que la version publiée rejetterait).
     # LISTE VIDE : aucune signature exigée, comme jusqu'à la v3.32 ; tools\publier.py le signale à chaque publication.
     # Une clé par chaîne entre apostrophes, d'un seul tenant.
-    return @()
+    # Clé du 29/11/2026 (RSA 3072 bits), créée par Thomas sur son PC : certificat « J.A.R.V.I.S. Publication » de son
+    # compte Windows, empreinte 19F4B35888B2A04A3B68296663853BB53B610F02.
+    return @('5hgQg4MW6H0exQnVTJTlXQVN57etBPFJVJzdOatrNtTtlfBJbCONqJxZI7Kil+FXAK7Ru6GGxY8PTlBaaQBTleGA8BVW/u0d7PJdc+HaG0CfY9MwUxNJ94k0/mCEluhDU619YKysRnjdhKAgnZOcCuYCSWQ7Qry53Uj3L83pdlscxo2av3KVw05MC1O0apcgFMnReVLTtwddWShYtmnCQarbsUQTRKrdTkDWxrG7iR2rT99WngpkwL5E+psPM9H4AyzTP4ITMAUwTu4WSUk641KX+9EuwfmrCxs7x9Pnnqdt0r07gsK5dbsnJYQ/qUa+My22hJkR6dN+SMEvYPpp8eSP+K0z823a45O/C11k6kWMjjTJFVVRwGLIZJzETk62zaMzLTH7kOsBoRI7Los7J+rPFUGwoMisIFA05iANAL1Jx40CQQpg10FKCu7KsvE8RY6FsBmni2ocH+5L/BIUsFQrwtPZMNpSdIpSl8o5/J3A0fFM3dUobXx5qYRGVqRN')
 }
 
 function Test-JarvisSignature([byte[]]$Bytes, [string]$SigText, [string[]]$Keys) {
