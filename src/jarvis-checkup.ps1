@@ -763,8 +763,10 @@ function Clear-KeyBuffer {
     try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch {}
 }
 
-function Read-Answer([string]$Prompt) {
-    # Saisie maison : Échap ou Ctrl+C annulent la question (retour $null) au lieu de couper le programme
+function Read-Answer([string]$Prompt, [switch]$NoStay) {
+    # Saisie maison : Échap ou Ctrl+C annulent la question (retour $null) au lieu de couper le programme.
+    # -NoStay (v3.33) : simple attente de fin (« Entrée pour fermer »), la fenêtre passe devant une fois sans rester
+    # « toujours visible »
     Clear-KeyBuffer
     $interactive = $true
     try { $null = [Console]::KeyAvailable } catch { $interactive = $false }
@@ -775,18 +777,20 @@ function Read-Answer([string]$Prompt) {
         if ($null -eq $a) { Write-Host ($Prompt + ' : [annulé, fin de l''entrée]') -ForegroundColor DarkGray }
         return $a
     }
-    # Fenêtre remise devant sans prendre le clavier (v3.26). v3.33 : si la fenêtre rouverte a pris le clavier malgré
-    # tout (TAKEN), les touches tapées entre-temps pour une autre fenêtre ne doivent pas répondre à la question
-    if ((Request-Attention) -eq 'TAKEN') { Clear-KeyBuffer }
+    # Fenêtre remise devant sans prendre le clavier (v3.26)
+    $null = Request-Attention -NoStay:$NoStay
     Write-Host ($Prompt + ' : ') -NoNewline
     $sb = New-Object System.Text.StringBuilder
     try {
         while ($true) {
-            # v3.33 : fenêtre à onglets gardée devant ; si on passe à un autre onglet pendant que la question attend,
-            # elle redevient ordinaire (sinon elle resterait devant tout pour un onglet qu'on ne voit plus)
-            while ($script:AttentionTopHosted -and $null -ne $script:AttentionTopWin -and -not [Console]::KeyAvailable) {
+            # v3.33 (retour de Thomas du 01/12/2026, scan complet sous Windows 10 : fenêtre bloquée devant les
+            # autres) : le « toujours visible » ne dure que tant qu'on n'est pas venu voir la fenêtre. Il est retiré
+            # dès qu'elle reçoit le clavier (un clic dessus suffit), qu'on la réduit, ou qu'on passe à un autre
+            # onglet (fenêtre à onglets). En v3.32, il fallait taper une touche, donc commencer à répondre : cliquer
+            # pour lire ou faire défiler laissait la fenêtre devant tout le reste.
+            while ($null -ne $script:AttentionTopWin -and -not [Console]::KeyAvailable) {
                 Start-Sleep -Milliseconds 150
-                if (-not (Test-AttentionTabShown $script:AttentionTopWin)) { Reset-AttentionTop }
+                if (Test-AttentionSeen $script:AttentionTopWin $script:AttentionTopHosted) { Reset-AttentionTop }
             }
             $k = [Console]::ReadKey($true)
             Reset-AttentionTop   # première touche : on est revenu, la fenêtre redevient ordinaire (v3.32)
@@ -1867,7 +1871,6 @@ function Initialize-NativeFocus {
 [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO fi);
-[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
 [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int max);
 [DllImport("user32.dll", EntryPoint = "SetWindowPos")] static extern bool SetPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
@@ -1917,7 +1920,29 @@ function Test-AttentionTabShown([IntPtr]$Win) {
     } catch { return $false }
 }
 
+function Get-AttentionRelease([bool]$Foreground, [bool]$Iconic, [bool]$Hosted, [bool]$TabShown) {
+    # v3.33 : faut-il retirer le « toujours visible » d'une question qui attend ? Oui dès qu'on est venu à la
+    # fenêtre (elle a le clavier), qu'on l'a réduite, ou, dans une fenêtre à onglets, que l'onglet de J.A.R.V.I.S.
+    # n'est plus celui affiché. Fonction pure, testée en T1.
+    if ($Foreground -or $Iconic) { return $true }
+    if ($Hosted -and -not $TabShown) { return $true }
+    return $false
+}
+
+function Test-AttentionSeen([IntPtr]$Win, [bool]$Hosted) {
+    # État réel de la fenêtre gardée devant (lecture seule), jugé par Get-AttentionRelease. Illisible : $true, la
+    # fenêtre n'est pas gardée devant à l'aveugle.
+    try {
+        $fg = ([JarvisNative.Focus]::GetForegroundWindow() -eq $Win)
+        $ic = [bool][JarvisNative.Win]::IsIconic($Win)
+        $shown = $true
+        if ($Hosted) { $shown = [bool](Test-AttentionTabShown $Win) }
+        return (Get-AttentionRelease $fg $ic $Hosted $shown)
+    } catch { return $true }
+}
+
 function Request-Attention {
+    param([switch]$NoStay)
     # v3.26 (demande de Thomas, 24/11/2026 : une question attendait parfois longtemps derrière d'autres fenêtres).
     # Avant chaque question, si la fenêtre de JARVIS n'est pas au premier plan : elle repasse devant les autres
     # fenêtres SANS prendre le clavier (passage « toujours visible » puis retour, SWP_NOACTIVATE), et son bouton
@@ -1932,15 +1957,14 @@ function Request-Attention {
     #   son bouton clignote.
     # Aucun contournement du verrou de Windows (Alt simulé, AttachThreadInput) : la frappe destinée à une autre
     # fenêtre répondrait à JARVIS. Limite : dans Windows Terminal, un onglet caché d'une fenêtre déjà au premier plan
-    # ne reçoit aucun signal. Rend NONE, SHOWN (remise devant et clignotement), FLASH (clignotement seul) ou TAKEN.
+    # ne reçoit aucun signal. Rend NONE, SHOWN (remise devant et clignotement) ou FLASH (clignotement seul).
     # v3.32 (retour de Thomas du 28/11/2026 : pendant un scan complet, le bouton clignotait mais la question restait
-    # cachée) : une fenêtre réduite est rouverte sans recevoir le clavier (SW_SHOWNOACTIVATE), puis remise devant
-    # comme les autres. Mesuré le 28/11/2026 sur le PC de Thomas, sans droits admin, ancienne console et Windows
-    # Terminal : une fenêtre qui a déjà été active une fois (toujours le cas ici : on a répondu au menu) se rouvre
-    # sans prendre le clavier, qu'elle ait été réduite active ou inactive ; seule une fenêtre jamais activée le
-    # prenait (fenêtre de banc lancée en arrière-plan : c'est ce qu'avait vu le relevé du 24/11). Le style « ne
-    # s'active pas » (WS_EX_NOACTIVATE) n'y change rien : non utilisé. Clavier reçu malgré tout (TAKEN) : plus aucune
-    # réouverture jusqu'à la fin ($script:AttentionNoRestore). Banc : chantiers/banc_devant.ps1.
+    # cachée) : la fenêtre remise devant reste « toujours visible » tant que la question attend (voir plus bas).
+    # La v3.32 rouvrait aussi une fenêtre réduite (SW_SHOWNOACTIVATE) : retiré en v3.33 (retour de Thomas du
+    # 01/12/2026, scan complet sous Windows 10 : « quand on la réduisait, elle revenait »). Réduire la fenêtre est
+    # un choix de l'utilisateur : elle reste réduite, seul son bouton clignote, comme de la v3.26 à la v3.31.
+    # -NoStay (v3.33) : attente qui n'est pas une question (« Entrée pour fermer ») : remise devant une fois, sans
+    # rester « toujours visible ». Banc : chantiers/banc_devant.ps1.
     # v3.33 (check-up du 28/11/2026, mesuré) : le « toujours visible » vaut pour toute la fenêtre. Dans Windows
     # Terminal à plusieurs onglets, il restait posé même si l'onglet de J.A.R.V.I.S. était caché derrière un autre,
     # et pour de bon si cet onglet était fermé pendant la question. Désormais : fenêtre à onglets gardée devant
@@ -1962,31 +1986,20 @@ function Request-Attention {
         if (-not [JarvisNative.Win]::IsWindowVisible($win)) { return 'NONE' }
         if ([JarvisNative.Focus]::GetForegroundWindow() -eq $win) { return 'NONE' }
         $res = 'FLASH'
-        if ([JarvisNative.Win]::IsIconic($win) -and -not $script:AttentionNoRestore) {
-            # SW_SHOWNOACTIVATE (4). La fenêtre appartient à un autre processus : elle se rouvre après le retour de
-            # ShowWindow, d'où l'attente (1 s au plus) avant de regarder qui a le clavier.
-            $null = [JarvisNative.Focus]::ShowWindow($win, 4)
-            for ($i = 0; $i -lt 20 -and [JarvisNative.Win]::IsIconic($win); $i++) { Start-Sleep -Milliseconds 50 }
-            Start-Sleep -Milliseconds 150
-            if ([JarvisNative.Focus]::GetForegroundWindow() -eq $win) {
-                # Le clavier est arrivé ici malgré tout : on ne recommence pas, et rien d'autre à signaler
-                $script:AttentionNoRestore = $true
-                return 'TAKEN'
-            }
-        }
         if (-not [JarvisNative.Win]::IsIconic($win)) {
             # SWP_NOSIZE (1) + SWP_NOMOVE (2) + SWP_NOACTIVATE (0x10) ; HWND_TOPMOST (-1) : « toujours visible ».
             # v3.32 (retour de Thomas du 28/11/2026, fenêtre ouverte derrière d'autres pendant un scan complet : le
             # bouton clignotait, la question restait cachée) : jusqu'à la v3.31, le retour immédiat à HWND_NOTOPMOST
             # laissait la fenêtre devant seulement jusqu'au premier clic dans la fenêtre active, qui repassait
             # dessus (mesuré le 28/11/2026 : une frappe la laisse devant, un clic la recouvre). Elle reste donc
-            # « toujours visible » tant que la question attend ; Reset-AttentionTop la rend ordinaire à la première
-            # touche reçue (Read-Answer) et à la fin du programme. Une fenêtre déjà « toujours visible » par le
+            # « toujours visible » tant que la question attend ; Reset-AttentionTop la rend ordinaire dès qu'on est
+            # venu à la fenêtre ou qu'on l'a réduite (Read-Answer, Test-AttentionSeen, v3.33), à la première touche
+            # reçue et à la fin du programme. Une fenêtre déjà « toujours visible » par le
             # choix de l'utilisateur (WS_EX_TOPMOST, 8, dans GWL_EXSTYLE, -20) n'est pas notée : elle le restera.
             $userTop = (([JarvisNative.Focus]::GetWindowLong($win, -20) -band 8) -ne 0)
             $hosted = ($win -ne $con)
-            $stay = $true
-            if ($hosted) { $stay = Test-AttentionTabShown $win }
+            $stay = (-not $NoStay)
+            if ($stay -and $hosted) { $stay = Test-AttentionTabShown $win }
             if ($stay) {
                 if (-not $userTop) {
                     $script:AttentionTopWin = $win
@@ -1996,7 +2009,7 @@ function Request-Attention {
                 }
                 $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
             } elseif (-not $userTop) {
-                # Onglet caché : la fenêtre passe devant les fenêtres ordinaires sans rester « toujours visible »
+                # Onglet caché ou -NoStay : la fenêtre passe devant les fenêtres ordinaires sans rester « toujours visible »
                 $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, [uint32]0x13)
                 $null = [JarvisNative.Win]::SetWindowPos($win, [IntPtr](-2), 0, 0, 0, 0, [uint32]0x13)
             }
@@ -4663,8 +4676,10 @@ function Get-WingetErrorHint([string]$Code) {
     switch -Regex ($Code) {
         # « Package hash verification failed » : l'éditeur a changé son fichier sans que winget le sache (CCleaner)
         '^0x8A150011$' { return 'le fichier de l''éditeur ne correspond pas à celui attendu : winget refuse de l''installer, par sécurité. Réessaie dans quelques jours ou mets-la à jour depuis l''application' }
-        # « ShellExecute installer failed » : le programme d'installation de l'éditeur a échoué (Java : code 1618)
-        '^0x8A150006$' { return 'son programme d''installation a échoué, souvent parce qu''une autre installation tournait : redémarre le PC, puis relance J.A.R.V.I.S.' }
+        # « ShellExecute installer failed » : le programme d'installation de l'éditeur a échoué (Java : code 1618).
+        # v3.33 : Logi Options+ 2.9 vers 3.0 sur le PC de Thomas le 01/12/2026, application que winget ne savait pas
+        # mettre à jour jusqu'au 30/11 : le redémarrage seul a peu de chances de suffire, d'où la seconde piste
+        '^0x8A150006$' { return 'son programme d''installation a échoué, souvent parce qu''une autre installation tournait : redémarre le PC, puis relance J.A.R.V.I.S. Si l''échec revient, mets-la à jour depuis l''application elle-même' }
         '^0x80070002$' { return 'un fichier manquait pendant l''installation : relance un scan pour réessayer' }
         # 0x8019xxxx = réponse HTTP d'erreur au téléchargement (0x80190193 = 403, « Interdit » selon « winget error ») :
         # le site de l'éditeur a refusé le fichier (Intel Extreme Tuning Utility sur MAJÉRION, 25/11/2026)
@@ -8770,6 +8785,28 @@ function Invoke-SelfTestAnalyzers {
         Assert-True ((Test-TabShown $null $null) -eq $false) 'titres absents'
         ('{0}/{0} cas' -f $n)
     }
+    Test-Case 'Premier plan : fin du « toujours visible »' {
+        # v3.33 (retour de Thomas du 01/12/2026) : colonnes = a le clavier, réduite, fenêtre à onglets, onglet
+        # affiché, puis le résultat attendu (vrai = la fenêtre redevient ordinaire)
+        $cases = @(
+            @($false, $false, $false, $true, $false),
+            @($false, $false, $false, $false, $false),
+            @($true, $false, $false, $true, $true),
+            @($false, $true, $false, $true, $true),
+            @($true, $true, $false, $true, $true),
+            @($false, $false, $true, $true, $false),
+            @($false, $false, $true, $false, $true),
+            @($true, $false, $true, $true, $true),
+            @($false, $true, $true, $true, $true)
+        )
+        $n = 0
+        foreach ($c in $cases) {
+            $got = Get-AttentionRelease ([bool]$c[0]) ([bool]$c[1]) ([bool]$c[2]) ([bool]$c[3])
+            Assert-True ($got -eq $c[4]) ('cas {0} : {1}' -f ($n + 1), $got)
+            $n++
+        }
+        ('{0}/{0} cas' -f $n)
+    }
     Test-Case 'Restes : disque interne ou externe d''après son bus' {
         $cases = @(
             @(17, 'FIXED'), @(11, 'FIXED'), @(3, 'FIXED'), @(8, 'FIXED'), @(10, 'FIXED'), @(16, 'FIXED'), @(1, 'FIXED'),
@@ -9784,6 +9821,7 @@ function Invoke-SelfTestAnalyzers {
         # Relevés de PC-LV le 21/11/2026 (journaux de winget) : CCleaner 0x8A150011, Java 0x8A150006 puis absent
         Assert-True ((Get-WingetErrorHint '0x8A150011') -match 'sécurité') 'empreinte différente (0x8A150011) sans explication'
         Assert-True ((Get-WingetErrorHint '0x8A150006') -match 'autre installation') 'installateur en échec (0x8A150006) sans explication'
+        Assert-True ((Get-WingetErrorHint '0x8A150006') -match 'depuis l.application') 'installateur en échec (0x8A150006) sans seconde piste'
         Assert-True ($null -eq (Get-WingetErrorHint '0x8A15FFFF')) 'code inconnu expliqué'
         # MAJÉRION le 25/11/2026 : Intel XTU 0x80190193 (HTTP 403), Epic Online Services 0x8A15008E
         Assert-True ((Get-WingetErrorHint '0x80190193') -match 'refusé le téléchargement') 'téléchargement refusé (403) sans explication'
@@ -11444,14 +11482,14 @@ try {
 if (-not $gotLock) {
     Write-Host '   [!] J.A.R.V.I.S. est déjà en cours d''exécution dans une autre fenêtre.' -ForegroundColor Yellow
     Write-Host '       Termine ou ferme l''autre fenêtre (installation et mise à jour comprises) avant d''en lancer une nouvelle.' -ForegroundColor Yellow
-    Read-Answer '   [Entrée pour fermer]' | Out-Null
+    Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
     exit 2
 }
 $null = Set-NoSleep $true
 
 if ($Uninstall) {
     Uninstall-Jarvis
-    Read-Answer '   [Entrée pour fermer]' | Out-Null
+    Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
     exit
 }
 
@@ -11467,7 +11505,7 @@ if ($Update) {
             Write-Host '       Vérifie la connexion Internet, puis relance.' -ForegroundColor DarkGray
         }
     }
-    Read-Answer '   [Entrée pour fermer]' | Out-Null
+    Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
     exit
 }
 
@@ -11657,14 +11695,14 @@ while (-not $modeOk) {
         if ($m -eq '3') { $script:RunSelfTest = $true }
         if ($m -eq '4' -and $JarvisInstalled) {
             Uninstall-Jarvis
-            Read-Answer '   [Entrée pour fermer]' | Out-Null
+            Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
             exit
         }
     }
     if ($script:RunSelfTest) {
         $fails = Invoke-SelfTest | Select-Object -Last 1
         Write-Host ''
-        Read-Answer '   [Entrée pour fermer]' | Out-Null
+        Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
         exit ([int]([int]$fails -gt 0))
     }
     $modeOk = $true
@@ -13741,7 +13779,7 @@ Invoke-EndOfScan $repFile
 $null = Set-NoSleep $false
 Write-Host ''
 Type-Line '   >> Fin de session. J.A.R.V.I.S. se met en veille.' 'DarkCyan'
-Read-Answer '   [Entrée pour fermer]' | Out-Null
+Read-Answer '   [Entrée pour fermer]' -NoStay | Out-Null
 } finally {
     Reset-AttentionTop
     try { [Console]::TreatControlCAsInput = $false } catch {}
